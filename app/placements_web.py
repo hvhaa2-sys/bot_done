@@ -97,6 +97,13 @@ def options(items, selected):
                    for value, label in items)
 
 
+def csv_download(rows, filename, venue=""):
+    localized = quote(f"{filename}{' — ' + venue[:80] if venue else ''}.csv", safe="")
+    return Response(placements_report.csv_bytes(rows), media_type="text/csv; charset=utf-8",
+                    headers={"Cache-Control": "private, no-store", "Content-Disposition":
+                             f"""attachment; filename="{filename}.csv"; filename*=UTF-8''{localized}"""})
+
+
 def booking_receipt(entry, code):
     a, b = (date.fromisoformat(entry[k]) for k in ("starts", "ends"))
     source = " · С бумажного листка" if entry["source"] == "paper" else ""
@@ -176,6 +183,8 @@ def install(app, services, admin_page, stylesheet):
         return "Гость" if demo and key == GUEST else registry.editor(key)
 
     def is_admin(req):
+        if COOKIE in req.cookies:
+            return False  # После личного входа реестр использует выбранный профиль.
         token = req.cookies.get("admin_token", "")
         return bool(token) and secrets.compare_digest(token.encode(), services.settings.admin_token.encode())
 
@@ -195,7 +204,7 @@ def install(app, services, admin_page, stylesheet):
     def login_form(error="", *, status=None, admin_only=False, **destination):
         fields = "".join(hidden(k, v) for k, v in destination.items() if v)
         action = ROOT + "/login"
-        if demo or admin_only:
+        if (demo and destination.get("view") != "mine") or admin_only:
             guest = ""
             if demo:
                 # С гостевым входом из отчёта открываем каталог того же месяца.
@@ -221,12 +230,18 @@ def install(app, services, admin_page, stylesheet):
 
     def show(req, code="", month="", edit=0, message="", status=200, access_key="", preview=None, venue="", medium=None,
              view="", free=False, basis="start", metric="", download="", draft=None, start="", end="", group="mall", member="", search="", saved=0, conflict=False, needs_check=False, initial=None):
-        admin, reporting, actor, _ = access(req)
+        admin, reporting, actor, guest = access(req)
         origin = catalog_filters(search)
         search = urlencode(origin)
-        is_report = view == "report"
+        personal = view == "mine"
+        is_report = view in ("report", "mine")
         basis = "confirmed" if basis == "confirmed" else "start"
-        if not actor or (is_report and not reporting):
+        if personal and reporting:
+            return back(month=month, view="report")
+        if personal and (not actor or guest):
+            return login_form("Для личной статистики войдите с кодом менеджера.", status=403 if guest else 401,
+                              view="mine", month=month, download=download)
+        if not actor or (view == "report" and not reporting):
             denied = is_report and bool(actor)
             return login_form("Отчёт доступен администратору." if denied else "", admin_only=is_report,
                               status=(403 if denied else 401) if is_report else None, code=code, month=month, search=search,
@@ -248,7 +263,13 @@ def install(app, services, admin_page, stylesheet):
                 selected, date_error = None, str(exc)
         first = month_start(month, default)
         month = first.isoformat()[:7]
-        if is_report and (metric or download):
+        if personal:
+            if download not in ("", "csv"):
+                return Response("Неизвестный формат отчёта.", status_code=400)
+            rows = registry.sales_lines(first, False, "", "all", owner=actor)
+            if download:
+                return csv_download(rows, f"my-sales-{month}")
+        elif is_report and (metric or download):
             if (metric and metric not in placements_report.METRICS) or download not in ("", "csv"):
                 return Response("Неизвестный вариант отчёта.", status_code=400)
             rows = registry.sales_lines(first, basis == "confirmed", venue, "sold" if metric == "deals" else metric or "all")
@@ -256,11 +277,8 @@ def install(app, services, admin_page, stylesheet):
                 rows = placements_report.group_rows(rows, group, member)
             if download:
                 filename = f"sales-{month}-{basis}-{metric or 'all'}"
-                localized = quote(f"{filename}{' — ' + venue[:80] if venue else ''}.csv", safe="")
-                return Response(placements_report.csv_bytes(rows), media_type="text/csv; charset=utf-8",
-                                headers={"Cache-Control": "private, no-store", "Content-Disposition":
-                                         f"""attachment; filename="{filename}.csv"; filename*=UTF-8''{localized}"""})
-        title = "Отчёт по продажам" if is_report else ("Реестр рекламных мест" if overview else "Бронирование")
+                return csv_download(rows, filename, venue)
+        title = {"mine": "Моя статистика", "report": "Отчёт по продажам"}.get(view, "Реестр рекламных мест" if overview else "Бронирование")
         body = f'<div class="reg-head"><h1>{title}</h1>'
         if not admin:
             label = "Администратор" if reporting else actor
@@ -321,8 +339,12 @@ def install(app, services, admin_page, stylesheet):
         ]
         if reporting:
             sections.append(("Отчёт", href(view="report", month=month), is_report))
+        elif not guest:
+            sections.append(("Моя статистика", href(view="mine", month=month), personal))
         body += '<nav class="reg-tabs" aria-label="Разделы реестра">' + "".join(
             f'<a href="{url}" {"aria-current=page" if active else ""}>{label}</a>' for label, url, active in sections) + '</nav>'
+        if personal:
+            return render(admin, body + placements_report.personal_body(rows, first, today))
         if is_report:
             if metric == "deals":
                 return render(admin, body + placements_report.deals_body(rows, first, today, basis, venue, group, member))
@@ -460,7 +482,7 @@ def install(app, services, admin_page, stylesheet):
                     start: str = Form(""), end: str = Form(""), group: str = Form(""), member: str = Form(""), search: str = Form("")):
         destination = dict(search=urlencode(catalog_filters(search)), code=code, month=month, venue=venue, medium=medium, view=view, free="1" if free else "",
                            basis=basis if view == "report" else "", metric=metric if view == "report" else "",
-                           download=download if view == "report" else "", start=start, end=end, group=group if view == "report" else "", member=member if view == "report" else "")
+                           download=download if view in ("report", "mine") else "", start=start, end=end, group=group if view == "report" else "", member=member if view == "report" else "")
         if mode == "guest" and demo:
             credential = GUEST
             if view == "report":
@@ -478,9 +500,13 @@ def install(app, services, admin_page, stylesheet):
         return response
 
     @app.post(ROOT + "/logout")
-    async def logout():
+    async def logout(request: Request):
         response = back()
-        response.delete_cookie(COOKIE, path=ROOT)
+        if COOKIE in request.cookies and request.cookies.get("admin_token"):
+            # Выход из личного кабинета на общем устройстве не открывает админку реестра.
+            response.set_cookie(COOKIE, "", path=ROOT, httponly=True, secure=request.url.scheme == "https", samesite="strict")
+        else:
+            response.delete_cookie(COOKIE, path=ROOT)
         return response
 
     @app.post(ROOT + "/seed")

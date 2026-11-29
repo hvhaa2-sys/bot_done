@@ -226,6 +226,28 @@ def deals_body(rows, first, today, basis, venue, group="mall", member=""):
     return body + f'</tbody></table><p><strong>Итого по указанным ценам — {deal_total(amounts)}</strong></p>'
 
 
+def personal_body(rows, first, today):
+    month = first.isoformat()[:7]
+    body = month_picker(first, today, view="mine")
+    if not rows:
+        return body + "<p>За этот месяц у вас пока нет продаж и броней.</p>"
+    sold = [r["sale_kopecks"] for r in rows if r["kind"] == "booked"]
+    total = deal_total(sold) if sold else rubles(0, display=True)
+    body += (f'<p>По месяцу начала размещения</p><div class="rep-total"><strong>{total}</strong></div>'
+             f'<p>Подтверждённые продажи · {len(sold)}<br>Предварительные брони · {len(rows)-len(sold)}</p>'
+             f'<div class="rep-actions"><a href="{href(view="mine", month=month, download="csv")}">Скачать мои записи (CSV)</a></div>')
+    labels = ("ТЦ и место", "Кампания", "Период", "Статус", "Стоимость")
+    body += '<table class="deals" aria-label="Мои записи"><thead><tr>' + "".join(
+        f'<th scope="col">{label}</th>' for label in labels) + "</tr></thead><tbody>"
+    for row in rows:
+        url = href(view="booking", code=row["code"], month=month, edit=row["id"]) + "#booking"
+        cells = (escape(row["title"]), f'<a href="{url}">{escape(row["reference"])}</a>',
+                 f'{date_ru(row["starts"])} — {date_ru(row["ends"])}', STATES[row["kind"]],
+                 rubles(row["sale_kopecks"], display=True))
+        body += "<tr>" + "".join(f'<td data-label="{label}">{value}</td>' for label, value in zip(labels, cells)) + "</tr>"
+    return body + "</tbody></table>"
+
+
 def csv_bytes(rows):
     output = io.StringIO(newline="")
     writer = csv.writer(output, delimiter=";")

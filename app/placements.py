@@ -465,9 +465,13 @@ class Placements:
                                 WHERE kind='booked' AND confirmed_on IS NULL""").fetchone()[0] if by_confirmation else 0
         return rows, undated
 
-    def sales_lines(self, first: date, by_confirmation: bool, venue: str, metric: str):
+    def sales_lines(self, first: date, by_confirmation: bool, venue: str, metric: str, *, owner: str | None = None):
         period_sql, dates = report_period(first, by_confirmation)
         conditions, params = [], list(dates)
+        if owner is not None:
+            # Бронь до назначения продавца относится к её автору. Последний редактор владельца не меняет.
+            conditions.append("COALESCE(NULLIF(b.seller,''), CASE WHEN b.kind='hold' THEN b.created_by END)=?")
+            params.append(owner)
         if venue:
             conditions.append("COALESCE(NULLIF(p.venue, ''), 'Без ТЦ')=?")
             params.append(venue)
