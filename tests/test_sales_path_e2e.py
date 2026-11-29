@@ -117,3 +117,21 @@ def test_take_it_in_telegram_gives_manager_booking_button(tmp_path, monkeypatch,
     assert len(urls) == 1
     assert parse_qs(urlsplit(urls[0]).query) == dict(view=["client"], code=[CODE], start=["2026-12-17"], end=["2026-12-19"])
     assert "https://" not in repr([m for m in rec.sent if m.get("business_connection_id")])
+
+
+def test_registry_link_for_checked_period_and_booking_request(registry, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    monkeypatch.setenv("PLACEMENT_REGISTRY_URL", "https://registry.test/placements")
+    services = SimpleNamespace(calendar_reader=registry, local_now=lambda: NOW)
+    def query(question, answer=""):
+        return parse_qs(urlsplit(asyncio.run(manager_booking_url(services, question, answer))).query)
+
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен с 1 по 14 декабря?")
+    for question, answer in [
+        ("А сейчас?", first.text),
+        ("Медиа-куб в ВЕЕР свободен с 1 по 14 декабря?", ""),
+        ("Можно поставить предварительную бронь на медиа-куб в ВЕЕР с 1 по 14 декабря?", ""),
+    ]:
+        assert query(question, answer) == dict(view=["client"], code=["ВМ-V3-А"], start=["2026-12-01"], end=["2026-12-14"])
+    assert not query("Бронь на экран в ВЕЕР с 1 по 14 декабря?")

@@ -95,6 +95,11 @@ def fitting(text, places):
                                      (p["code"], p["title"], p["venue"] + " экран" * (p["medium"] == "screen")))]
 
 
+def named_places(text, places):
+    said = stems(text)
+    return [p for p in fitting(text, places) if stems(p["venue"]) and not stems(p["venue"]) - said]
+
+
 def remembered(conversation, places):
     """Места календаря по ТЦ, формату и зоне, которые клиент назвал раньше.
     None — клиент ТЦ не называл, пустой список — такого места в календаре нет."""
@@ -141,7 +146,7 @@ def choose_place(options, window) -> Reply:
                  "дату начала и окончания.", 1, "calendar_place")
 
 
-BOOKING = re.compile(r"\b(?:забронируйте|забронировать|хочу\s+забронировать|поставьте\s+бронь\s+на|можно(?:\s+ли)?(?:\s+взять)?)\b")
+BOOKING = re.compile(r"\b(?:забронируйте|забронировать|хочу\s+забронировать|(?:поставить|поставьте)\s+(?:предварительную\s+)?бронь(?:\s+на)?|бронь\s+на|можно(?:\s+ли)?(?:\s+взять)?)\b")
 BOOKING_LABEL = "Открыть бронь в реестре"
 
 
@@ -153,27 +158,30 @@ async def manager_booking_url(services, question, answer=""):
     if target.scheme != "https" or not target.hostname or target.query or target.fragment or target.username:
         return ""
     text = question.casefold().replace("ё", "е")
-    lead = LEAD.search(answer or "")
-    if not (ASK.search(text) or BOOKING.search(text) or lead):
+    answer = answer or ""
+    known = PREVIOUS.match(answer) if "Сверено с календарём " in answer else LEAD.match(answer)
+    if not (known or ASK.search(text) or BOOKING.search(text)):
         return ""
     try:
         today = services.local_now().date()
-        if lead and not (ASK.search(text) or BOOKING.search(text)):
-            # «Берём!» после ответа календаря: место и даты уже названы в ответе бота
-            title, first_text, last_text = lead.groups()
-            place = next((p for p in await asyncio.to_thread(services.calendar_reader.places)
-                          if p["title"] == title), None)
+        if known:
+            title, first_text, last_text = known.groups()
             first, last = (datetime.strptime(v, "%d.%m.%Y").date() for v in (first_text, last_text))
-            if place and today <= first <= last:
-                return base + "?" + urlencode(dict(view="client", code=place["code"], start=first, end=last))
-            return ""
-        window = dates(text, today)
-        if not window:
-            return ""
-        first, last, rest = window
+        else:
+            window = dates(text, today)
+            if not window:
+                return ""
+            first, last, rest = window
         if not first or not last or first < today or first > last or (last-first).days > 365:
             return ""
-        place = resolve(BOOKING.sub(" ", ASK.sub(" ", rest)), await asyncio.to_thread(services.calendar_reader.places))
+        places = await asyncio.to_thread(services.calendar_reader.places)
+        if known:
+            place = next((p for p in places if p["title"] == title), None)
+        else:
+            subject = BOOKING.sub(" ", ASK.sub(" ", rest))
+            place = resolve(subject, places)
+            if not place and len(candidates := named_places(subject, places)) == 1:
+                place = candidates[0]
         if place:
             return base + "?" + urlencode(dict(view="client", code=place["code"], start=first, end=last))
     except (ValueError, OverflowError, sqlite3.Error):
@@ -284,7 +292,7 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             return choose_place(screens, window)
         if not place and asked and not screen_ref and not only_dates:
             # «Медиа-куб в ВЕЕР свободен?» — ТЦ назван, подходит одно место: оно и есть
-            named = [p for p in fitting(remaining, places) if stems(p["venue"]) and not stems(p["venue"]) - stems(remaining)]
+            named = named_places(remaining, places)
             if len(named) == 1:
                 place = named[0]
         if (not place and asked and not screen_ref and not only_dates and conversation and conversation.venue

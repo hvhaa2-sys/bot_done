@@ -244,9 +244,11 @@ class MaxBot:
             log.warning("MAX: отправка не удалась (%s)", type(exc).__name__)
             return None
 
-    async def send_card(self, chat_id: int, text: str, dialog_id: int, buttons: Buttons | None = None) -> bool:
+    async def send_card(self, chat_id: int, text: str, dialog_id: int, buttons: Buttons | None = None,
+                        *, only_with_booking: bool = False) -> bool:
         kind = "Черновик" if buttons else "Вопрос"
         dialog = self.services.db.get_dialog(dialog_id) if dialog_id else None
+        link = ""
         if dialog:
             manager = self.services.db.get_connection(dialog["connection_id"])
             if manager and self.test_active(manager):
@@ -254,6 +256,8 @@ class MaxBot:
             link = await manager_booking_url(self.services, dialog["question"], dialog["answer"] or "")
             if link:
                 buttons = [*(buttons or []), [(BOOKING_LABEL, link)]]
+        if only_with_booking and not link:
+            return False
         suffix = f"\n\n{kind} #{dialog_id}. {_MAX_CARD_HINT} — ответ уйдёт клиенту."
         # Общий flow ограничивает карточки Telegram; в MAX отправляем полный текст по частям.
         text = text.rstrip()
@@ -585,8 +589,8 @@ class MaxBot:
                 services.db.set_dialog_status(out.dialog_id, D.ESCALATED)
                 await self.send_card(conn.owner_chat_id, f"Не получилось отправить ответ клиенту {client} через MAX.\n\n"
                                                         f"Вопрос клиента:\n«{text}»", out.dialog_id)
-        if sent and not out.to_manager and not out.notice and await manager_booking_url(services, text):
-            await self.send_card(conn.owner_chat_id, f"{client} спрашивает о размещении:\n«{text}»", out.dialog_id)
+        if sent and not out.to_manager and not out.notice:
+            await self.send_card(conn.owner_chat_id, f"{client} спрашивает о размещении:\n«{text}»", out.dialog_id, only_with_booking=True)
         if out.notice and sent:
             await self.send_card(conn.owner_chat_id, out.notice.replace(cut(text), text), out.dialog_id)
             # Клиент готов к заказу — самое время попросить контакт; менеджер уже получил сигнал
