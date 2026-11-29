@@ -187,3 +187,45 @@ def test_second_clip_rechecks_calendar_but_price_question_does_not(registry):
     reply = ask(registry, "А второй ролик туда же на эти же даты влезет?", history)
     assert reply.reason == "placement_calendar" and "ВМ-V3-А" in reply.text and "01.12.2026 — 14.12.2026" in reply.text
     assert ask(registry, "а сколько на эти же даты?", history) is None
+
+
+def test_holidays_after_calendar_require_new_dates(registry):
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен с 15 по 31 дек?")
+    followup = ask(registry, "А на новогодние праздники?", [("…", first.text)])
+    assert followup.reason == "calendar_period" and "Медиа-куб" in followup.text
+    assert "31.12" not in followup.text
+
+
+def test_accepting_days_requires_exact_free_period(registry):
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен с 16 по 25 декабря?")
+    history = [("…", first.text)]
+    assert ask(registry, "Хорошо, берём с 16 по 25.", history).reason == "lead"
+    other = ask(registry, "Хорошо, берём с 17 по 25.", history)
+    assert other is None or other.reason != "lead"
+
+
+def test_model_cannot_announce_calendar_availability():
+    import json
+
+    from app.core.assistant import Assistant
+    from app.core.knowledge import KnowledgeBase
+    from app.llm.mock import MockProvider
+
+    assistant = Assistant(KnowledgeBase([], [], []), MockProvider())
+    answer = "На новогодние праздники медиа-куб доступен: с 1 по 14 декабря."
+    raw = json.dumps(dict(answer=answer, needs_manager=False, confidence=1))
+    reply = assistant._decide(raw, "А на праздники?", [], "Сезонные цены", [])
+    assert reply.decision == "escalate" and reply.reason == "unverified_availability"
+
+
+def test_expensive_format_prompts_for_budget_before_suggesting_alternatives():
+    from pathlib import Path
+
+    from app.core.assistant import Assistant
+    from app.core.knowledge import KnowledgeBase
+    from app.llm.mock import MockProvider
+
+    kb = KnowledgeBase.load(Path(__file__).resolve().parents[1] / "data/kb")
+    first = [("Сколько стоит экран в ВЕЕР?", "Экран стоит 31 500 ₽ в месяц.")]
+    reply = asyncio.run(Assistant(kb, MockProvider()).answer("ну дорого чет", first))
+    assert reply.reason == "clarify:budget" and not reply.llm_called

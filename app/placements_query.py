@@ -18,6 +18,8 @@ from .core.calendar_period import Period, dates
 from .placements import Placements
 
 DAY_ONLY = re.compile(r"(?:а\s+)?(?:на\s+)?(\d{1,2})[-‑]?(?:е|ое|го)[ ?!.]*")
+HOLIDAYS = re.compile(r"(?:а\s+)?на\s+(?:(?:новогодние|майские)\s+праздники|праздники|выходные)[?!. ]*")
+TAKE_DAYS = re.compile(r"(?:хорошо[, ]+|да[, ]+)?бер[её]м\s+с\s+(\d{1,2})\s+по\s+(\d{1,2})[!. ]*")
 PERIOD_TEXT = r"(\d{2}\.\d{2}\.\d{4}) — (\d{2}\.\d{2}\.\d{4})"
 PREVIOUS = re.compile(r"^(.+?), " + PERIOD_TEXT + r":")
 EDGE_PROMPT = re.compile(r"^(До какого|С какого) числа проверить (.+) (?:с|до) (\d{2}\.\d{2}\.\d{4})\?$")
@@ -212,14 +214,21 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
     except (ValueError, OverflowError):
         named_dates = None
     rechecking = bool(RECHECK.search(text) and recent_known) or bool(re.search(r"\bпровер\w*", text) and named_dates)
-    if accepts_offer(text):
+    same_days = TAKE_DAYS.fullmatch(text.strip())
+    accepted = accepts_offer(text)
+    if same_days and known and BOOKING_OFFER in previous:
+        _, first, last = known.groups()
+        accepted = (first[3:] == last[3:] and int(first[:2]) == int(same_days[1])
+                    and int(last[:2]) == int(same_days[2]))
+    if accepted:
         if known and BOOKING_OFFER in previous:
             title, first, last = known.groups()
             return Reply(ANSWER, f"Для оформления размещения «{title}» с {first} по {last} подключится менеджер. "
                          "Бронь требует его подтверждения.", 1, "lead")
         return Reply(ANSWER, "Спасибо! Менеджер проверит доступность и свяжется с вами для оформления. "
                      "Для брони нужно его подтверждение.", 1, "lead")
-    intent = ASK.search(text)
+    holiday = known and HOLIDAYS.fullmatch(text.strip())
+    intent = ASK.search(text) or holiday
     simple_request = re.match(r"можно(?:\s+ли)?\s+", text.strip())
     if len(text) > 400 or not (intent or simple_request or sales_prompt or period_prompt or edge_prompt or place_prompt
                                or both_prompt or known or rechecking):
@@ -256,7 +265,7 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             return None
         remaining = window[2] if window else text
         remaining = POLITE.sub("", remaining)
-        if day:
+        if day or holiday:
             remaining = ""
         if not intent and not (place_prompt or both_prompt) and place_words(remaining) not in (Counter(), Counter({"а": 1})):
             return None
