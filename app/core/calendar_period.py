@@ -24,7 +24,7 @@ DAY = rf"(\d{{1,2}})(?:\.(\d{{1,2}})(?:\.(\d{{4}}))?|\s+({MONTH})(?:\s+(\d{{4}})
 RANGE = re.compile(rf"(?<![\w.])(?:(?:с|со|от|на)\s+)?(\d{{1,2}})(?:\.(\d{{1,2}})(?:\.(\d{{4}}))?|"
                    rf"\s+({MONTH})(?:\s+(\d{{4}}))?)?\s*(?:по|до|[–—-])\s*{DAY}(?!\w|\.\d)")
 SINGLE = re.compile(rf"(?<![\w.])(?:(с|со|от|по|до|на)\s+)?{DAY}(?!\w|\.\d)")
-DURATION = re.compile(r"\bна\s+(?:(\d+|две|одну)\s+)?(день|дней|дня|недел[юиь]|месяц)\b")
+DURATION = re.compile(r"\bна\s+(?:(\d+|две|одну)\s+)?(день|дней|дня|недел[юиь]|месяц?)\b")
 
 
 def _parts(fields):
@@ -49,10 +49,12 @@ def dates(text: str, today: date) -> Period | None:
         last = None if edge in ("с", "со", "от") else point
     else:
         return None
-    rest = text[:match.start()] + " " + text[match.end():]
+    # «До 29 декабря включительно» — та же конечная дата.
+    after = re.sub(r"^\s+включительно\b", "", text[match.end():], count=1)
+    rest = text[:match.start()] + " " + after
     if first and not last and (duration := DURATION.search(rest)):
         number, unit = duration.groups()
-        if unit != "месяц":
+        if not unit.startswith("меся"):
             count = int(number) if number and number.isdigit() else 2 if number == "две" else 1
             if count < 1:
                 raise ValueError("Пустой период")

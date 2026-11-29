@@ -74,7 +74,8 @@ def option_cost(row, query: str) -> int | None:
     return cost
 
 
-def fits_budget(row, query: str, budget: int) -> bool:
+def fits_budget(row, query: str, budget: int, *, placement: int | None = None,
+                preparation: int | None = None) -> bool:
     from .answer_grounding import periods
 
     cost = option_cost(row, query)
@@ -88,4 +89,6 @@ def fits_budget(row, query: str, budget: int) -> bool:
         bill_units, bill_count = billing[0][0]
         if units == bill_units:
             factor = (count + bill_count - 1) // bill_count
-    return cost * factor + row.extras_total() <= budget
+    spend, extras = cost * factor, row.extras_total()
+    return (spend + extras <= budget and (placement is None or spend <= placement)
+            and (preparation is None or extras <= preparation))

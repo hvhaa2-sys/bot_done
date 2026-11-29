@@ -50,6 +50,8 @@ _PRORATE = re.compile(r"(?:будет|выйдет|обойдется|получ
                        r"(?:цен|стоимост|сумм)\w*[^.!?]{0,25}пополам", re.I)
 _BUDGET_FIT = re.compile(r"(?:в рамках|в пределах|под|ваш\w*)[^.!?]{0,35}бюджет|укладыва|вписыва|"
                          r"(?:за|на)\s*\d[\d\s]*(?:₽|руб\w*)[^.!?]{0,45}возможн", re.I)
+_RECOMMENDATION = re.compile(r"\b(?:рекомендую|советую|предлагаю|можно рассмотреть|"
+                             r"(?:эти|такие) варианты подходят|подход(?:ит|ят) по (?:цене|стоимости))", re.I)
 _OVER_BUDGET = re.compile(r"не (?:укладыва|вписыва)|превыш|выше (?:бюджет|лимит)|недостат", re.I)
 
 
@@ -386,7 +388,14 @@ def budget_issues(kb: KnowledgeBase, answer: str, hits: list[SearchHit], *, tota
     """
     if not any((total, placement, preparation)):
         return ""
-    positive = [s for s in _SENTENCES.split(answer) if _BUDGET_FIT.search(s) and not _OVER_BUDGET.search(s)]
+    sentences = _SENTENCES.split(answer)
+    positive = [s for s in sentences if _BUDGET_FIT.search(s) and not _OVER_BUDGET.search(s)]
+    # Цена и рекомендация могут стоять в соседних предложениях. Отдельно названный
+    # слишком дорогой носитель допустим, если бот объяснил превышение в этой фразе.
+    if total and any(_RECOMMENDATION.search(s) for s in sentences):
+        for sentence in sentences:
+            if not _OVER_BUDGET.search(sentence) and any(amount > total for amount in extract_amounts(sentence)):
+                return "общий бюджет"
     if not positive:
         return ""
     amounts = set(extract_amounts(answer))

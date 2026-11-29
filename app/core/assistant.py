@@ -21,7 +21,7 @@ from datetime import date
 from ..llm.base import LLMProvider
 from .conversation import MAX_CLARIFICATIONS, Conversation
 from .answer_grounding import correct_mixed_dimensions, billing_periods, budget_issues, check_price_periods, price_term_suffix, property_issues
-from .client_intent import active_request, is_ready_to_buy
+from .client_intent import accepts_offer, active_request, is_ready_to_buy
 from .knowledge import KnowledgeBase, PriceRow, SearchHit, _CITY_TOKENS, _format_words, format_rub, parse_budget
 from .price_guard import (drop_bracket_totals, computed_totals, drop_numbers, extract_amounts, extract_numbers,
                           row_multipliers, ungrounded_numbers,
@@ -256,6 +256,8 @@ class Assistant:
                 if period and period.missing and not re.search(r"\b(?:или|между|завтра|через)\b|\d\s*[–—-]\s*\d", period.rest):
                     reason = period.missing
             return Reply(ESCALATE, self.holding_message, 0.0, reason)
+        if accepts_offer(question):
+            return Reply(ESCALATE, self.holding_message, 1, R_ORDER)
         if _OFF_TOPIC_RE.search(from_translit(question)) and not _AD_TOPIC_RE.search(question):
             return Reply(ANSWER, OFF_TOPIC_MESSAGE, 1.0, R_OFF_TOPIC)
         if _BILLBOARD_RE.search(question) and not self.kb._venues_in(question):
@@ -293,12 +295,36 @@ class Assistant:
         if self.check_requested_facts:
             if fact := self.kb.missing_requested_fact(question, hits):
                 return Reply(ESCALATE, self.holding_message, 0.0, f"missing_fact:{fact}")
-        if state.budget and (parse_budget(question.lower()) or re.search(
+        picking = bool(re.search(r"предложи|порекоменду|подбер|подобрать|посоветуй|подешевле|дешевле|"
+                                 r"какие (?:есть )?варианты|что (?:есть|можно|подойд[её]т)|в (?:этот|мой|наш) бюджет", question, re.I))
+        if state.budget and (picking or parse_budget(question.lower()) or re.search(
                 r"бюджет|влез|уклад|покаж|сколько|стоим|цен|за\s+\d|\bдо\s+\d|не дороже|не больше", question, re.I)):
-            from .price_options import fits_budget
+            from .price_options import fits_budget, months, option_cost
 
-            eligible = [h for h in hits if h.chunk.kind == "price"
-                        and fits_budget(self.kb.prices[int(h.chunk.id.split("-")[1])], query, state.budget)]
+            rows = [(h, self.kb.prices[int(h.chunk.id.split("-")[1])]) for h in hits if h.chunk.kind == "price"]
+            eligible = [(h, row) for h, row in rows if fits_budget(row, query, state.budget,
+                        placement=state.placement_budget, preparation=state.preparation_budget)]
+            if picking:
+                eligible = [(h, row) for h, row in eligible if not vat_unknown(row) and "без ндс" not in row.notes.lower()]
+                if eligible and len(eligible) < len(rows):
+                    lines = []
+                    for _, row in eligible[:3]:
+                        if months(query) and not row.extras_total() and not row.parts()["term"] and row.period:
+                            cost = option_cost(row, query)
+                            lines.append(f"{_row_title(row)} — {format_rub(cost)}{price_term_suffix(row.period)}.")
+                        else:
+                            lines.append(row.render())
+                    intro = f"При бюджете до {format_rub(state.budget)} можно рассмотреть:"
+                    # Если клиент спросил об определённом носителе, объясняем, почему его нет в списке.
+                    for _, row in rows:
+                        name = re.sub(r"^цифровой\s+", "", row.format, flags=re.I)
+                        cost = option_cost(row, query)
+                        if cost and cost > state.budget and name.casefold() in question.casefold():
+                            intro = (f"{row.format} стоит {format_rub(cost)}{price_term_suffix(row.period)}. "
+                                     f"В пределах {format_rub(state.budget)} есть другие варианты:")
+                            break
+                    return Reply(ANSWER, intro + "\n" + "\n".join(lines), 1, "budget_options",
+                                 [h.chunk.id for h, _ in eligible[:3]])
             if not eligible:
                 if state.venue and state.format and state.place:
                     place = set(self.kb.normalize(state.place))

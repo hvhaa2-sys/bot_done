@@ -148,6 +148,8 @@ async def process_client_message(services: Services, conn: Connection, chat_id: 
 
 
 def human_reason(reason: str) -> str:
+    if reason == "ungrounded:['разрешение']":
+        return "разрешение ролика в черновике расходится с техтребованиями"
     key = reason.split(":", 1)[0]
     return REASONS.get(key, reason)
 
