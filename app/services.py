@@ -14,6 +14,7 @@ from pathlib import Path
 from dataclasses import dataclass, replace
 from zoneinfo import ZoneInfo
 
+from .channels.observation import ObservationQueue
 from .placements_query import calendar_reply
 from .registry_reader import RegistryReader
 from .max_inbox import MaxInbox
@@ -200,6 +201,7 @@ class Services:
         # «telegram» — __main__, «max» — run_max. Без неё ответить с сайта нельзя — админка так и скажет
         self.client_senders: dict = {}
         self.sending_dialogs: set[int] = set()
+        self.observations = ObservationQueue(self)
         self._background: set[asyncio.Task] = set()
         if self.draft_changed():  # заметки правили в Obsidian или файлы заменили, пока бот был выключен
             logging.getLogger(__name__).info(self.kb_changed("Правка файлов базы вне админки"))
@@ -227,6 +229,10 @@ class Services:
         task = asyncio.create_task(run())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+    async def wait_background(self):
+        """Дождаться сохранения извлечённых фактов перед чтением результатов симуляции."""
+        await asyncio.gather(*self._background)
 
     async def decide_draft(self, dialog_id: int, action: str, text: str = "") -> str:
         """Решение по вопросу из админки — как кнопки и ответ на карточку в мессенджере. send — отправить черновик,
@@ -302,7 +308,8 @@ class Services:
 
     async def collect_candidates(self, *, source: str, connection_id: str | None, chat_id: int | None,
                                  dialog_id: int | None, client_question: str, manager_text: str,
-                                 observation_id: int | None = None, source_message_ids: tuple[int, ...] = ()) -> int:
+                                 observation_id: int | None = None, source_message_ids: tuple[int, ...] = (),
+                                 observed_message: int | None = None) -> int:
         """Ответ менеджера клиенту → кандидаты в базу знаний. До утверждения бот их не видит.
         Возвращает, сколько кандидатов добавлено."""
         if chat_id in self.privacy.erased:
@@ -317,6 +324,9 @@ class Services:
             self.db.add_usage(self.local_now().strftime("%Y-%m-%d"), tokens)
         if chat_id in self.privacy.erased or (source == "observe" and not self.privacy.allowed(connection_id, chat_id)):
             return 0
+        if observed_message is not None and self.db.observation_context(connection_id, chat_id, observed_message) != (
+                observation_id, client_question, manager_text, source_message_ids):
+            return 0  # переписку успели исправить или удалить во время запроса к модели
         for fact in facts:
             notes = [candidates.review_note(self.kb, fact.question, fact.answer),
                      *(NOTE_PREFIX + warning for warning in

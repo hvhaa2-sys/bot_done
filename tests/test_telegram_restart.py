@@ -135,7 +135,7 @@ def test_polling_acknowledges_only_after_sqlite_commit(tmp_path, monkeypatch):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise sqlite3.OperationalError("simulated database lock")
+            raise sqlite3.OperationalError("database is locked")
         return put(*args)
 
     monkeypatch.setattr(inbox, "put", locked_once)
@@ -165,3 +165,54 @@ def test_polling_acknowledges_only_after_sqlite_commit(tmp_path, monkeypatch):
             await task
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("error", "failures", "attempts"), [
+    ("no such column", 10, 1), ("database is locked", 3, 4), ("database is busy", 50, 31),
+])
+def test_storage_retry_keeps_polling_and_pending_question(tmp_path, monkeypatch, error, failures, attempts):
+    from app.channels import telegram_business as channel
+    services, dp, bot, _ = open_bot(tmp_path)
+    tg.connect(dp, bot)
+    inbox = services.db.telegram_inbox
+    write = inbox.put
+    calls = 0
+
+    def sometimes_locked(*args):
+        nonlocal calls
+        calls += 1
+        if calls <= failures:
+            raise sqlite3.OperationalError(error)
+        return write(*args)
+
+    async def immediate(delay):
+        assert delay == 2
+
+    monkeypatch.setattr(inbox, "put", sometimes_locked)
+    monkeypatch.setattr(channel.asyncio, "sleep", immediate)
+    if failures >= attempts:
+        with pytest.raises(sqlite3.OperationalError, match=error):
+            tg.feed(dp, bot, event("Первый вопрос", 11))
+        assert any(error in msg for _, msg in services.events)
+    else:
+        tg.feed(dp, bot, event("Первый вопрос", 11))
+        assert len(services.db.recent_dialogs(10)) == 1
+    assert calls == attempts
+    monkeypatch.setattr(inbox, "put", write)
+    tg.feed(dp, bot, event("Второй вопрос", 12))
+    assert services.db.recent_dialogs(1)[0]["question"] == "Второй вопрос"
+
+
+def test_saved_question_survives_permanent_flush_error(tmp_path, monkeypatch):
+    services, dp, bot, sent = open_bot(tmp_path)
+    tg.connect(dp, bot)
+    inbox = services.db.telegram_inbox
+    with monkeypatch.context() as patcher:
+        def broken(*args):
+            raise sqlite3.OperationalError("no such column")
+        patcher.setattr(inbox, "reconcile_delivery", broken)
+        with pytest.raises(sqlite3.OperationalError, match="no such column"):
+            tg.feed(dp, bot, event("Какие требования к макету?", 12))
+    assert [row["mid"] for row in inbox.pending((tg.CONN, tg.CLIENT))] == [12]
+    asyncio.run(startup(dp, bot, services))
+    assert not inbox.pending((tg.CONN, tg.CLIENT)) and len(services.db.recent_dialogs(3)) == 1

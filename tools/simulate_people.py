@@ -192,6 +192,7 @@ async def run_simulation(folder: Path, *, allow_api: bool = False, max_calls: in
         checks = report["checks"]
         checks["candidates_not_published_automatically"] = services.kb_version == initial_version \
             and not services.draft_changed()
+        await services.wait_background()
         pending = [dict(r) for r in services.db.candidates()]
         report["candidates"] = pending
         general_chats = {500 + i for i, case in enumerate(cases) if case["id"] != "unknown"}

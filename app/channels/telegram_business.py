@@ -218,6 +218,8 @@ async def on_business_message(message: Message, bot: Bot, services: Services, bu
     else:
         try:
             await flush_messages(bot, services, buffer, key)
+        except sqlite3.OperationalError:
+            raise  # запись уже в inbox, ошибку обработает middleware
         except Exception:
             buffer.schedule(bot, services, key, 5)
             raise
@@ -324,7 +326,9 @@ class TelegramBuffer:
         await asyncio.sleep(delay)
         self.timers.pop(key, None)
         try:
-            await flush_messages(bot, services, self, key)
+            await with_storage_retry(lambda: flush_messages(bot, services, self, key), services)
+        except sqlite3.OperationalError:
+            return  # вопрос остаётся в inbox до восстановления
         except Exception:
             log.exception("Не удалось обработать сохранённый вопрос Telegram")
             if key not in self.timers:
@@ -369,16 +373,23 @@ async def flush_messages(bot, services, buffer, key):
         inbox.finish(key, mids)
 
 
-async def retry_storage(handler, event, data):
-    """SQLite временно недоступна: polling не должен подтвердить это событие."""
-    while True:
+async def with_storage_retry(operation, services):
+    for attempt in range(31):
         try:
-            return await handler(event, data)
-        except sqlite3.OperationalError:
-            if event.event_type not in {"business_message", "edited_business_message", "deleted_business_messages"}:
+            return await operation()
+        except sqlite3.OperationalError as exc:
+            if attempt == 30 or str(exc).lower() not in {"database is locked", "database is busy"}:
+                note = f"Telegram: ошибка SQLite после {attempt + 1} попыток: {exc}"
+                log.exception(note)
+                services.event(note)
                 raise
-            log.exception("Telegram ждёт записи события в SQLite")
             await asyncio.sleep(2)
+
+
+async def retry_storage(handler, event, data):
+    if event.event_type in {"business_message", "edited_business_message", "deleted_business_messages"}:
+        return await with_storage_retry(lambda: handler(event, data), data["services"])
+    return await handler(event, data)
 
 
 async def answer_client(bot: Bot, services: Services, connection_id: str, chat_id: int, text: str,

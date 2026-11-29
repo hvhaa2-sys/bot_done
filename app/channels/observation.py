@@ -2,13 +2,44 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
+from typing import TYPE_CHECKING
 
 from aiogram.types import Message
 
 from ..db import Connection
-from ..services import Services
+if TYPE_CHECKING:
+    from ..services import Services
 
 log = logging.getLogger(__name__)
+
+
+class ObservationQueue:
+    """Один обработчик на оба канала. В очереди только идентификаторы сообщений."""
+
+    def __init__(self, services: Services, limit: int = 32):
+        self.services = services
+        self.pending = deque(maxlen=limit)
+        self.running = False
+
+    def put(self, connection_id, chat_id, message_id):
+        if len(self.pending) == self.pending.maxlen:
+            log.warning("Очередь наблюдения заполнена, пропущено старейшее извлечение фактов")
+        self.pending.append((connection_id, chat_id, message_id))
+        if not self.running:
+            self.running = True
+            self.services.in_background(self.drain())
+
+    async def drain(self):
+        try:
+            while self.pending:
+                item = self.pending.popleft()
+                try:
+                    await collect_observed(self.services, *item)
+                except Exception:
+                    log.exception("Не удалось выделить кандидатов из наблюдения")
+        finally:
+            self.running = False
 
 
 async def observe(message: Message, services: Services, conn: Connection, text: str) -> bool:
@@ -16,7 +47,7 @@ async def observe(message: Message, services: Services, conn: Connection, text: 
     Возвращает, новое ли это сообщение (False — повторная доставка без изменений)."""
     if not services.privacy.allowed(conn.id, message.chat.id):
         return False
-    # Модель может работать несколько секунд: порядок сообщений и пересборка кандидатов — под одним замком.
+    # Под замком только запись. Модель читает сохранённую переписку в фоне.
     async with services.chat_lock(conn.id, message.chat.id):
         manager = bool(message.from_user and message.from_user.id == conn.owner_user_id)
         _, changed = services.db.observe_message(
@@ -27,7 +58,7 @@ async def observe(message: Message, services: Services, conn: Connection, text: 
             return False
         services.event("Наблюдение: сохранено сообщение менеджера" if manager else "Наблюдение: сохранено сообщение клиента")
         if manager and (message.text or message.caption):
-            await collect_observed(services, conn.id, message.chat.id, message.message_id)
+            services.observations.put(conn.id, message.chat.id, message.message_id)
         return True
 
 
@@ -40,9 +71,6 @@ async def collect_observed(services: Services, connection_id: str, chat_id: int,
         return
     anchor, question, answer, sources = context
     services.db.invalidate_observed_candidates([anchor])
-    try:
-        await services.collect_candidates(source="observe", connection_id=connection_id, chat_id=chat_id,
-                                          dialog_id=None, client_question=question, manager_text=answer,
-                                          observation_id=anchor, source_message_ids=sources)
-    except Exception:  # noqa: BLE001 — сообщение уже сохранено, сбор знаний не мешает переписке
-        log.exception("Не удалось выделить кандидатов из наблюдения")
+    await services.collect_candidates(source="observe", connection_id=connection_id, chat_id=chat_id,
+                                      dialog_id=None, client_question=question, manager_text=answer,
+                                      observation_id=anchor, source_message_ids=sources, observed_message=message_id)

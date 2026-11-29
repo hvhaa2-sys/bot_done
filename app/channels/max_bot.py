@@ -40,7 +40,6 @@ from ..core.pii import find_phone
 from ..placements_query import BOOKING_LABEL, manager_booking_url
 from ..services import EDIT_REQUIRED_MESSAGE, Services, can_send_draft, copies_rejected_draft
 from .flow import HOLDING_SENT, cut, human_reason, process_client_message
-from .observation import collect_observed
 from .max_api import REQUEST_CONTACT, Buttons, MaxApi, MaxError
 from .telegram_business import (MEDIA_KINDS, MessageBuffer, build_candidates_message, build_summary,
                                 collect_quietly, mode_name, short, wait_text)
@@ -248,6 +247,9 @@ class MaxBot:
         kind = "Черновик" if buttons else "Вопрос"
         dialog = self.services.db.get_dialog(dialog_id) if dialog_id else None
         if dialog:
+            manager = self.services.db.get_connection(dialog["connection_id"])
+            if manager and self.test_active(manager):
+                text += "\nВы в тесте. Ответьте на карточку как обычно или отправьте /exit"
             link = await manager_booking_url(self.services, dialog["question"])
             if link:
                 buttons = [*(buttons or []), [(BOOKING_LABEL, link)]]
@@ -337,6 +339,10 @@ class MaxBot:
         # Команды — менеджеру; клиенту только /start и /manager, остальное со слэшем — обычное сообщение
         if manager and self.test_active(manager):
             if not manager.approved or not manager.enabled or chat_id != manager.owner_chat_id:
+                return
+            link = message.get("link") or {}
+            if link.get("type") == "reply" and _CARD_ID_RE.search((link.get("message") or {}).get("text") or ""):
+                await self.on_manager_message(message, manager, chat_id, text)
                 return
             command = text.strip().lower() if not message.get("link") else ""
             if command in ("/exit", "/test off", "/test", "/test reset"):
@@ -819,10 +825,10 @@ class MaxBot:
                 self.test_turns.pop(manager.id, None)
                 key = "max-test:" + manager.id
                 if command == "/exit" or args.strip().lower() == "off":
-                    services.db.delete_settings([key])
+                    services.db.delete_settings([key, key + ":last"])
                     await self.send(chat_id, "Тест завершён. Вы снова в чате менеджера.")
                 else:
-                    services.db.set_settings({key: "1"})
+                    services.db.set_settings({key: "1", key + ":last": str(time.time())})
                     await self.send(chat_id, "Тестовый чат. Напишите вопрос как клиент. "
                                          "Попробуйте «Можно флаги №8 в ВЕЕР на 17–19 декабря?».\n"
                                          "/test — новый разговор, /exit — вернуться к работе.")
@@ -850,13 +856,25 @@ class MaxBot:
             await self.send(chat_id, HELP)
 
     def test_active(self, manager):
-        return self.services.db.get_settings().get("max-test:" + manager.id) == "1"
+        key = "max-test:" + manager.id
+        settings = self.services.db.get_settings()
+        if settings.get(key) != "1":
+            return False
+        try:
+            if time.time() - float(settings.get(key + ":last", 0)) < 30 * 60:
+                return True
+        except ValueError:
+            pass
+        self.services.db.delete_settings([key, key + ":last"])
+        self.test_turns.pop(manager.id, None)
+        return False
 
     async def test_answer(self, manager, chat_id, text):
         services = self.services
         async with services.chat_lock("max-test", chat_id):
             if not self.test_active(manager):
                 return
+            services.db.set_settings({"max-test:" + manager.id + ":last": str(time.time())})
             if not text or len(text) > 4000:
                 await self.send(chat_id, "Для теста напишите текстовый вопрос длиной до 4000 символов.")
                 return
@@ -1005,13 +1023,9 @@ class MaxBot:
         await self.send(chat_id, "Отправлено клиенту.")
         # Ответ на старую карточку после нового вопроса нельзя сопоставить по порядку сообщений
         if text and new and latest and latest["id"] == dialog["id"]:
-            services.in_background(self.collect_observed_locked(manager.id, client_chat, message_seq(sent)))
+            services.observations.put(manager.id, client_chat, message_seq(sent))
 
         return True
-
-    async def collect_observed_locked(self, connection_id: str, chat_id: int, message_id: int) -> None:
-        async with self.services.chat_lock(connection_id, chat_id):
-            await collect_observed(self.services, connection_id, chat_id, message_id)
 
     async def on_callback(self, callback: dict, message: dict) -> None:
         payload, callback_id = callback.get("payload") or "", callback.get("callback_id") or ""
@@ -1019,7 +1033,7 @@ class MaxBot:
         action, _, rest = payload.partition(":")
         services = self.services
         manager = services.db.get_connection(f"{CONN_PREFIX}{user_id}")
-        if manager and self.test_active(manager):
+        if manager and self.test_active(manager) and action not in {"send", "skip", "flag", "cand"}:
             await self.answer(callback_id, "Вы в тесте. Для работы с карточкой отправьте /exit.")
             return
         if action == "cand":

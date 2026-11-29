@@ -105,3 +105,24 @@ def test_personal_test_asks_place_and_dates_and_says_what_client_sees(tmp_path, 
     draft = say("Кто готовит ролик для экрана?")
     assert "черновик в карточке менеджера" in draft and "Клиент этот текст не увидит" in draft
     assert not any(m["chat_id"] != mx.MANAGER_CHAT for m in api.sent)
+
+
+def test_real_cards_and_timeout_in_personal_test(tmp_path, monkeypatch):
+    import time
+    services, bot, api = mx.env.__wrapped__(tmp_path)
+    mx.connect(bot)
+    mx.feed(bot, mx.message("/test", mx.MANAGER, mx.MANAGER_CHAT))
+    mx.feed(bot, mx.message("Какие требования к макету?"))
+    card = mx.to(api, mx.MANAGER_CHAT)[-1]["text"]
+    assert card.count("Вы в тесте. Ответьте на карточку") == 1
+    mx.feed(bot, mx.reply_to(card, "Макет нужен в PDF."))
+    assert mx.to(api, mx.CLIENT_CHAT)[-1]["text"] == "Макет нужен в PDF."
+    mx.feed(bot, mx.message("Какие требования к макету?"))
+    row = services.db.recent_dialogs(1)[0]
+    mx.feed(bot, mx.callback(f"send:{row['id']}", mx.to(api, mx.MANAGER_CHAT)[-1]["text"]))
+    assert mx.to(api, mx.CLIENT_CHAT)[-1]["text"] == row["answer"]
+    later = time.time() + 31 * 60
+    monkeypatch.setattr(time, "time", lambda: later)
+    mx.feed(bot, mx.message("Здравствуйте", mx.MANAGER, mx.MANAGER_CHAT))
+    assert "Команды менеджера" in mx.to(api, mx.MANAGER_CHAT)[-1]["text"]
+    assert "max-test:" + mx.CONN not in services.db.get_settings()

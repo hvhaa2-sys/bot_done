@@ -608,7 +608,7 @@ class Database:
         rows = self.conn.execute(
             """SELECT * FROM observed_messages WHERE connection_id=? AND chat_id=? AND message_id<=?
                ORDER BY message_id DESC LIMIT 100""", (connection_id, chat_id, message_id)).fetchall()
-        if not rows or rows[0]["role"] != "manager":
+        if not rows or rows[0]["message_id"] != message_id or rows[0]["role"] != "manager":
             return None
         manager, client = [], []
         i = 0
