@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .. import db as D
@@ -33,6 +34,9 @@ REASONS = {
     "ungrounded": "клиент спрашивает о том, чего нет в базе знаний",
     "greeting": "приветствие",
     "small_talk": "отвечать не нужно",
+    "telegram_backlog": "получено после простоя — проверьте, ответил ли уже менеджер",
+    "manager_takeover": "менеджер вступил в диалог, пока бот ждал продолжения вопроса",
+    "telegram_delivery_unknown": "связь прервалась при отправке — проверьте переписку перед ответом",
     "media": "голосовое или файл — бот такие не разбирает",
     "relayed": "бот не отвечал: чат на паузе или бот был выключен",
     "lead": "клиент оставил заявку",
@@ -58,7 +62,8 @@ class Outgoing:
 
 
 async def process_client_message(services: Services, conn: Connection, chat_id: int, text: str,
-                                 client: str = "") -> Outgoing:
+                                 client: str = "", *, current_connection: Callable[[], Connection | None] | None = None,
+                                 before_commit: Callable[[int], None] | None = None) -> Outgoing:
     """client — имя клиента для карточки менеджеру (в журнал не пишется)."""
     if conn.mode in D.SILENT_MODES:
         return Outgoing(0)
@@ -74,8 +79,12 @@ async def process_client_message(services: Services, conn: Connection, chat_id: 
     history = services.db.chat_history(conn.id, chat_id)
     conversation = Conversation.replay(services.kb, services.db.conversation_turns(conn.id, chat_id))
     reply = await services.answer(text, history, conversation=conversation)
+    # Смена режима или маршрута во время генерации действует до записи ответа в журнал.
+    current = current_connection() if current_connection else services.db.get_connection(conn.id)
+    if not current or current.id != conn.id or not current.enabled or not current.approved or current.mode in D.SILENT_MODES:
+        return Outgoing(0)
     # Расписание: в рабочее время менеджер на месте — бот в автоответе только готовит черновики
-    mode = "draft" if conn.mode == "auto" and not services.auto_allowed() else conn.mode
+    mode = "auto" if conn.mode == current.mode == "auto" and services.auto_allowed() else "draft"
     # Пока модель думала, менеджер мог ответить сам: клиенту ничего не шлём, ответ — черновиком менеджеру
     if services.db.is_paused(conn.id, chat_id):
         mode = "draft"
@@ -86,7 +95,7 @@ async def process_client_message(services: Services, conn: Connection, chat_id: 
         return Outgoing(0)
     if reply.reason == R_GREETING:
         greeting = services.sign(reply.text)
-        return Outgoing(0, to_client=greeting if mode == "auto" else None, greeting=greeting)
+        return Outgoing(0, to_client=greeting if mode == "auto" else None, greeting=greeting if current.mode == conn.mode else None)
 
     if mode == "auto" and reply.is_answer:
         status, to_client = D.SENT_AUTO, services.sign(reply.text)
@@ -104,7 +113,7 @@ async def process_client_message(services: Services, conn: Connection, chat_id: 
         connection_id=conn.id, chat_id=chat_id, question=text, answer=reply.text,
         decision=reply.decision, reason=reply.reason, confidence=reply.confidence,
         status=status, sources=reply.sources, latency_ms=reply.latency_ms, mode=mode,
-        kb_version=services.kb_version,
+        kb_version=services.kb_version, before_commit=before_commit,
     )
 
     # Что клиент уже назвал за разговор: ТЦ, формат, срок, бюджет — менеджеру не листать переписку

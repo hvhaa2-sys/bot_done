@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .core.pii import mask_pd
 from .core.facts import contains
+from .telegram_inbox import TelegramInbox
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS connections (
@@ -171,6 +172,8 @@ class Database:
             self.conn.execute("ALTER TABLE candidates ADD COLUMN source_message_ids TEXT NOT NULL DEFAULT '[]'")
         self.conn.commit()
 
+        self.telegram_inbox = TelegramInbox(self.conn)
+
     # --- подключения Telegram Business ---
     def upsert_connection(self, id: str, owner_user_id: int, owner_chat_id: int,
                           enabled: bool, can_reply: bool, default_mode: str) -> Connection:
@@ -255,15 +258,18 @@ class Database:
     # --- журнал диалогов ---
     def log_dialog(self, *, connection_id: str | None, chat_id: int | None, question: str,
                    answer: str, decision: str, reason: str, confidence: float, status: str,
-                   sources: list[str], latency_ms: int, mode: str, kb_version: int | None = None) -> int:
-        cur = self.conn.execute(
-            """INSERT INTO dialogs (connection_id, chat_id, question, answer, decision, reason,
-                 confidence, status, sources, latency_ms, mode, created_at, kb_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (connection_id, chat_id, mask_pd(question), answer, decision, reason, confidence, status,
-             json.dumps(sources, ensure_ascii=False), latency_ms, mode, time.time(), kb_version),
-        )
-        self.conn.commit()
+                   sources: list[str], latency_ms: int, mode: str, kb_version: int | None = None,
+                   before_commit=None) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT INTO dialogs (connection_id, chat_id, question, answer, decision, reason,
+                     confidence, status, sources, latency_ms, mode, created_at, kb_version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (connection_id, chat_id, mask_pd(question), answer, decision, reason, confidence, status,
+                 json.dumps(sources, ensure_ascii=False), latency_ms, mode, time.time(), kb_version),
+            )
+            if before_commit is not None:
+                before_commit(cur.lastrowid)
         return int(cur.lastrowid)
 
     # --- наблюдение: бот молчит, записываем вопросы и как быстро ответил менеджер ---

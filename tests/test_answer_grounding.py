@@ -82,7 +82,7 @@ def test_first_message_scoped_budget_uses_total_not_preparation_limit():
 
     class PriceLLM(LLMProvider):
         async def complete(self, system, messages):
-            assert "20 000" in system
+            assert any("20 000" in text for text in json.loads(messages[0]["content"])["sources"])
             return json.dumps({"answer": "Экран ДЕПО — 20 000 ₽ за месяц.", "confidence": 1, "needs_manager": False})
 
     reply = asyncio.run(Assistant(kb, PriceLLM()).answer(

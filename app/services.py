@@ -14,6 +14,8 @@ from pathlib import Path
 from dataclasses import dataclass, replace
 from zoneinfo import ZoneInfo
 
+from .placements_query import calendar_reply
+from .registry_reader import RegistryReader
 from .max_inbox import MaxInbox
 from .chat_names import ChatNames
 from .consent import Consents
@@ -153,6 +155,8 @@ def apply(settings: Settings, values: dict[str, str]) -> Settings:
 class Services:
     def __init__(self, settings: Settings, llm: LLMProvider | None = None):
         self.speech = SpeechRecognizer(settings.speech_enabled, settings.speech_python)
+        socket = os.environ.get("PLACEMENT_REGISTRY_SOCKET")
+        self.calendar_reader = RegistryReader(socket) if socket else None
         self.base_settings = settings
         self.db = Database(settings.db_path)
         self.overrides = self._load_overrides()
@@ -278,7 +282,7 @@ class Services:
         return Assistant(self.kb, self.llm, min_score=self.settings.retrieval_min_score,
                          confidence_threshold=self.settings.confidence_threshold,
                          holding_message=self.holding_message, greeting_message=self.greeting_message,
-                         address=self.current()["address"])
+                         address=self.current()["address"], today=lambda: self.local_now().date())
 
     async def collect_candidates(self, *, source: str, connection_id: str | None, chat_id: int | None,
                                  dialog_id: int | None, client_question: str, manager_text: str,
@@ -518,7 +522,7 @@ class Services:
         return Assistant(self.draft_kb(), self.llm, min_score=self.settings.retrieval_min_score,
                          confidence_threshold=self.settings.confidence_threshold,
                          holding_message=self.holding_message, greeting_message=self.greeting_message,
-                         address=self.current()["address"])
+                         address=self.current()["address"], today=lambda: self.local_now().date())
 
     async def update_settings(self, values: dict[str, str]) -> list[str]:
         """Сохранить настройки из админки и сразу применить. Возвращает ошибки."""
@@ -582,6 +586,14 @@ class Services:
         Каждое обращение к модели учитывается; после дневного лимита модель не вызывается."""
         limited = self.llm_limit_reached()
         assistant = self.draft_assistant() if draft else self.assistant
+        if self.calendar_reader is not None:
+            calendar = await asyncio.to_thread(calendar_reply, self.calendar_reader, question, history or [],
+                                               self.local_now(), assistant)
+            if calendar is not None:
+                if conversation is not None:
+                    conversation.observe(assistant.kb, question)
+                    conversation.finish(calendar.decision, calendar.reason)
+                return calendar
         reply = await assistant.answer(question, history, allow_llm=not limited, last_question=last_question,
                                             conversation=conversation)
         if reply.llm_called:

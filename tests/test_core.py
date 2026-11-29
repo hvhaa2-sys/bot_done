@@ -25,9 +25,11 @@ class FakeLLM(LLMProvider):
         self.raw = raw or json.dumps({"answer": answer, "confidence": confidence,
                                       "needs_manager": needs_manager}, ensure_ascii=False)
         self.calls: list[str] = []
+        self.messages = []
 
     async def complete(self, system, messages):
         self.calls.append(system)
+        self.messages.append(list(messages))
         return self.raw
 
 
@@ -148,7 +150,8 @@ def test_escalate_on_llm_error(kb):
 def test_context_contains_only_found_chunks(kb):
     llm = FakeLLM("ok")
     run(Assistant(kb, llm).answer("Какие требования к макету?"))
-    assert "PDF" in llm.calls[0] and "[1]" in llm.calls[0]
+    sources = json.loads(llm.messages[0][0]["content"])["sources"]
+    assert "PDF" in sources[0] and "PDF" not in llm.calls[0]
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -357,7 +360,9 @@ def test_long_question_and_history_are_clipped(kb):
             return self.raw
     history = [("Какие требования к макету? " * 100, "PDF " * 300)]
     run(Assistant(kb, Recording("Макет в PDF.")).answer("Какие требования к макету? " + "а " * 5000, history))
-    assert seen and all(len(m["content"]) <= 1600 for m in seen)
+    payload = json.loads(seen[0]["content"])
+    assert len(payload["question"].removesuffix("…")) <= 1500
+    assert all(len(field.removesuffix("…")) <= 600 for turn in payload["history"] for field in turn)
 
 
 def test_no_model_call_after_daily_limit(kb):

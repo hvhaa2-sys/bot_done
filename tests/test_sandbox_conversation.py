@@ -70,9 +70,10 @@ def test_sandbox_clarifies_venue_then_format_and_answers(sandbox_app):
         third = ask(client, "Экран")
         assert "30 000" in third.text and "Бот ответит сам" in third.text
         assert len(llm.calls) == 1
-        system, messages = llm.calls[0]
-        assert "ТЦ: ВЕЕР Молл, Екатеринбург" in system and "формат: экран" in system
-        assert messages[-1]["content"] == "Экран"
+        _, messages = llm.calls[0]
+        payload = json.loads(messages[0]["content"])
+        assert "ТЦ: ВЕЕР Молл, Екатеринбург" in payload["parameters"] and "формат: экран" in payload["parameters"]
+        assert payload["question"] == "Экран"
         saved = turns(services, session)
         assert [row["reason"] for row in saved] == ["clarification:venue", "clarification:format", ""]
         assert all(row["status"] == "sandbox" for row in saved)
@@ -94,16 +95,18 @@ def test_browser_sessions_keep_selections_and_clarification_limits_separate(sand
         assert "Какой формат рекламы" in ask(second, "В ДЕПО").text
         llm.answer = "Экран в ДЕПО — 50 000 ₽ за месяц."
         assert "50 000" in ask(second, "Экран").text
-        second_system, second_messages = llm.calls[-1]
-        assert "ТЦ: ДЕПО Молл, Нижний Тагил" in second_system
-        assert "ВЕЕР" not in second_system
+        _, second_messages = llm.calls[-1]
+        second_parameters = json.loads(second_messages[0]["content"])["parameters"]
+        assert "ТЦ: ДЕПО Молл, Нижний Тагил" in second_parameters
+        assert "ВЕЕР" not in second_parameters
         assert not any("ВЕЕР" in message["content"] for message in second_messages)
 
         llm.answer = "Экран в ВЕЕР — 30 000 ₽ за месяц."
         assert "30 000" in ask(first, "А на месяц?").text
-        first_system, first_messages = llm.calls[-1]
-        assert "ТЦ: ВЕЕР Молл, Екатеринбург" in first_system
-        assert "ДЕПО" not in first_system
+        _, first_messages = llm.calls[-1]
+        first_parameters = json.loads(first_messages[0]["content"])["parameters"]
+        assert "ТЦ: ВЕЕР Молл, Екатеринбург" in first_parameters
+        assert "ДЕПО" not in first_parameters
         assert not any("ДЕПО" in message["content"] for message in first_messages)
         assert len(turns(services, first_session)) == 2
         assert len(turns(services, second_session)) == 3

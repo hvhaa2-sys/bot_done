@@ -46,6 +46,8 @@ def fit(text: str) -> str:
 def keyboard(buttons: Buttons) -> dict:
     """Кнопки под сообщением: при нажатии бот получает событие message_callback с этим payload."""
     def button(text: str, payload: str) -> dict:
+        if payload.startswith("https://"):
+            return {"type": "link", "text": text, "url": payload}
         if payload == REQUEST_CONTACT:
             return {"type": "request_contact", "text": text}
         return {"type": "callback", "text": text, "payload": payload}

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 
 from .price_guard import extract_amounts
 
-_MONTHS = ("январ", "феврал", "март", "апрел", "ма[йея]", "июн", "июл", "август",
+_MONTHS = ("январ", "феврал", "март", "апрел", r"ма(?:й|я|е|ю|ем|йск\w*)\b", "июн", "июл", "август",
            "сентябр", "октябр", "ноябр", "декабр")
 
 
@@ -17,6 +18,32 @@ def months(text: str) -> set[int]:
         if re.fullmatch(r"\s*(?:[-–—]|по|до)\s*", text[end:start], re.I):
             out.update(range(first, last + 1) if first <= last else (*range(first, 13), *range(1, last + 1)))
     return out
+
+
+def price_years(text: str, today: date) -> set[int]:
+    """Ближайшие месяцы из запроса, включая переход года и явно указанный год тарифа."""
+    points = [(m.start(), m.end(), month, int(m[1]) if m[1] else None)
+              for month, name in enumerate(_MONTHS, 1)
+              for m in re.finditer(r"\b" + name + r"\w*\b(?:\s+(20\d{2})\b)?", text, re.I)]
+    numeric = r"(?<![\d.])(?:0?[1-9]|[12]\d|3[01])\.(0?[1-9]|1[0-2])\b(?:\.(20\d{2})\b)?"
+    points.extend((m.start(), m.end(), int(m[1]), int(m[2]) if m[2] else None) for m in re.finditer(numeric, text))
+    points.sort()
+    join = r"\s*(?:года\s+|г\.\s*)?(?:[-–—]|и|по|до)\s*"
+    years = set()
+    previous_year = today.year
+    for i, (start, end, month, year) in enumerate(points):
+        if year is None and i + 1 < len(points):
+            next_start, _, next_month, next_year = points[i + 1]
+            if next_year and re.fullmatch(join, text[end:next_start], re.I):
+                year = next_year - (month > next_month)
+        if year is None:
+            if i and re.fullmatch(join, text[points[i - 1][1]:start], re.I):
+                year = previous_year + (month < points[i - 1][2])
+            else:
+                year = today.year + (month < today.month)
+        years.add(year)
+        previous_year = year
+    return years
 
 
 def option_cost(row, query: str) -> int | None:

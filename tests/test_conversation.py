@@ -87,7 +87,7 @@ def test_selection_survives_more_than_three_follow_ups(kb):
     assert "монтаж" in state.intent
     # 30 000 ₽ × три месяца больше общего бюджета 80 000 ₽: отказ в подборе без модели.
     assert len(llm.calls) == len(questions) - 1
-    assert VEER in llm.calls[-1][0]
+    assert VEER in json.loads(llm.calls[-1][1][0]["content"])["parameters"]
     assert "80000" in state.query(questions[-1])
 
 

@@ -5,21 +5,20 @@
 from __future__ import annotations
 
 import json
-import re
 
 from .base import LLMProvider
-
-_BLOCK_RE = re.compile(r"^\[(\d+)\] (.+?)(?=^\[\d+\] |\Z)", re.MULTILINE | re.DOTALL)
-
 
 class MockProvider(LLMProvider):
     name = "mock"
 
     async def complete(self, system: str, messages: list[dict]) -> str:
-        blocks = _BLOCK_RE.findall(system)
-        if not blocks:
+        try:
+            sources = json.loads(messages[0]["content"])["sources"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            sources = []
+        if not sources:
             return json.dumps({"answer": "", "confidence": 0.1, "needs_manager": True}, ensure_ascii=False)
-        text = blocks[0][1].strip()
+        text = sources[0].strip()
         if "Ответ:" in text:
             text = text.split("Ответ:", 1)[1].strip()
         elif text.startswith("Прайс:"):

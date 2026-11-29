@@ -129,7 +129,7 @@ def test_neighbour_position_price_in_faq_does_not_authorize_its_price_for_select
         "Сколько стоит экспонирование автомобиля на месте 1 в ВЕЕР?"))
     assert "price-0" in reply.sources and "price-1" not in reply.sources
     assert any(source.startswith("faq-") for source in reply.sources)
-    assert llm.calls and "220 000" in llm.calls[0][0], "Цена соседнего места действительно осталась в FAQ контекста"
+    assert llm.calls and any("220 000" in text for text in json.loads(llm.calls[0][1][0]["content"])["sources"]), "Цена соседнего места действительно осталась в FAQ контекста"
     assert reply.decision == decision
     if decision == ESCALATE:
         assert reply.reason.startswith("price_mismatch")

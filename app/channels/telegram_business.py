@@ -19,6 +19,9 @@ import datetime as dt
 import logging
 import re
 import statistics
+import sqlite3
+import time
+from dataclasses import replace
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import (TelegramAPIError, TelegramForbiddenError, TelegramNetworkError,
@@ -28,6 +31,7 @@ from aiogram.types import (BusinessConnection, BusinessMessagesDeleted, Callback
                            InlineKeyboardMarkup, Message)
 
 from .. import db as D
+from ..placements_query import BOOKING_LABEL, manager_booking_url
 from ..services import Services
 from .flow import HOLDING_NOT_SENT, HOLDING_SENT, process_client_message
 from .observation import observe
@@ -103,7 +107,7 @@ async def on_business_connection(bc: BusinessConnection, bot: Bot, services: Ser
 
 
 # --- сообщения в личных чатах менеджера ---
-async def on_business_message(message: Message, bot: Bot, services: Services, buffer: MessageBuffer) -> None:
+async def on_business_message(message: Message, bot: Bot, services: Services, buffer: TelegramBuffer) -> None:
     conn = services.db.get_connection(message.business_connection_id or "")
     if conn is None and message.business_connection_id:
         # Подключение было, пока бот не работал (или база пересоздана) — спросим у Telegram
@@ -189,27 +193,37 @@ async def on_business_message(message: Message, bot: Bot, services: Services, bu
             await hand_media_to_manager(bot, services, conn, chat_id, kind, client_name(message))
         return  # стикеры и гифки молча пропускаем
     # Сообщение пролежало в очереди, пока бот был выключен: менеджер мог уже ответить сам
-    if is_stale(message.date, services.settings.stale_message_minutes):
-        services.event(f"{chat}: старое сообщение (бот был выключен) — пропускаю, менеджер мог уже ответить")
-        return
     if services.db.is_paused(conn.id, chat_id):
         services.event(f"{chat}: «{short(text, 60)}» — чат на паузе, бот молчит (снять: /resume)")
         return
 
     key = (conn.id, chat_id)
-    buffer.parts.setdefault(key, []).append((message.message_id, text))
-    buffer.names[key] = client_name(message)
-    delay = float(services.current()["merge_seconds"])
-    if delay <= 0:
-        await answer_client(bot, services, conn.id, chat_id, buffer.take(key), buffer.names.pop(key, ""))
+    inbox = services.db.telegram_inbox
+    if not inbox.put(key, message.message_id, text, conn.mode, message.date.timestamp()):
+        if key not in buffer.timers and inbox.pending(key):
+            buffer.schedule(bot, services, key, float(services.current()["merge_seconds"]))
         return
-    # Клиент ещё печатает: откладываем ответ, пока он не замолчит на delay секунд
-    if (old := buffer.timers.pop(key, None)) is not None:
-        old.cancel()
-    buffer.timers[key] = asyncio.create_task(answer_later(bot, services, buffer, key, delay))
+    if is_stale(message.date, services.settings.stale_message_minutes):
+        # При долгом простое менеджер мог ответить вручную. Вопрос остаётся виден в админке.
+        services.db.log_dialog(connection_id=conn.id, chat_id=chat_id, question=text, answer="", decision="escalate",
+                               reason="telegram_backlog", confidence=0, status=D.ESCALATED, sources=[],
+                               latency_ms=0, mode=conn.mode, kb_version=services.kb_version,
+                               before_commit=lambda dialog: inbox.mark_delivery(key, [message.message_id], dialog))
+        inbox.finish(key, [message.message_id])
+        return
+    buffer.live.setdefault(key, {})[message.message_id] = (text, client_name(message))
+    delay = float(services.current()["merge_seconds"])
+    if delay > 0:
+        buffer.schedule(bot, services, key, delay)
+    else:
+        try:
+            await flush_messages(bot, services, buffer, key)
+        except Exception:
+            buffer.schedule(bot, services, key, 5)
+            raise
 
 
-async def on_edited_business_message(message: Message, buffer: MessageBuffer, services: Services) -> None:
+async def on_edited_business_message(message: Message, buffer: TelegramBuffer, services: Services) -> None:
     """Клиент поправил сообщение, пока бот ждал паузы, — отвечаем на исправленный текст."""
     conn = services.db.get_connection(message.business_connection_id or "")
     if conn and conn.mode == "off":
@@ -222,21 +236,22 @@ async def on_edited_business_message(message: Message, buffer: MessageBuffer, se
         return
     key = (message.business_connection_id or "", message.chat.id)
     text = message.text or message.caption
-    if key in buffer.parts and text:
-        buffer.parts[key] = [(mid, text if mid == message.message_id else old) for mid, old in buffer.parts[key]]
+    if text:
+        async with services.chat_lock(*key):
+            services.db.telegram_inbox.edit(key, message.message_id, text)
+            cached = buffer.live.get(key, {})
+            if message.message_id in cached:
+                cached[message.message_id] = (text, cached[message.message_id][1])
 
 
-async def on_deleted_business_messages(event: BusinessMessagesDeleted, buffer: MessageBuffer, services: Services) -> None:
-    """Клиент удалил сообщение, пока бот ждал паузы, — на удалённое не отвечаем."""
-    async with services.chat_lock(event.business_connection_id, event.chat.id):
-        services.db.delete_observations(event.business_connection_id, event.chat.id, event.message_ids)
+async def on_deleted_business_messages(event: BusinessMessagesDeleted, buffer: TelegramBuffer, services: Services) -> None:
+    """Удалённая часть не должна вернуться после повторной доставки или перезапуска."""
     key = (event.business_connection_id, event.chat.id)
-    if key in buffer.parts:
-        buffer.parts[key] = [(mid, t) for mid, t in buffer.parts[key] if mid not in set(event.message_ids)]
-        if not buffer.parts[key]:
-            buffer.parts.pop(key)
-            if (timer := buffer.timers.pop(key, None)) is not None:
-                timer.cancel()
+    async with services.chat_lock(*key):
+        services.db.delete_observations(*key, event.message_ids)
+        services.db.telegram_inbox.finish(key, event.message_ids)
+        for mid in event.message_ids:
+            buffer.live.get(key, {}).pop(mid, None)
 
 
 MEDIA_KINDS = {"voice": "голосовое сообщение", "video_note": "видеосообщение", "audio": "аудио",
@@ -288,26 +303,82 @@ async def hand_media_to_manager(bot: Bot, services: Services, conn: D.Connection
                     services=services, connection_id=conn.id)
 
 
-async def answer_later(bot: Bot, services: Services, buffer: MessageBuffer, key: tuple[str, int],
-                       delay: float) -> None:
-    try:
+class TelegramBuffer:
+    """Таймеры только будят обработчик. Источник вопросов — SQLite."""
+
+    def __init__(self):
+        self.timers = {}
+        self.tasks = set()
+        self.live = {}
+
+    def schedule(self, bot, services, key, delay):
+        old = self.timers.pop(key, None)
+        if old is not None:
+            old.cancel()
+        task = asyncio.create_task(self._later(bot, services, key, delay))
+        self.timers[key] = task
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _later(self, bot, services, key, delay):
         await asyncio.sleep(delay)
-    except asyncio.CancelledError:
-        return  # пришло ещё сообщение — ответим на всё вместе позже
-    buffer.timers.pop(key, None)
-    text, client = buffer.take(key), buffer.names.pop(key, "")
-    connection_id, chat_id = key
-    if not text:
-        return
-    # Пока ждали, менеджер мог ответить сам — тогда молчим
-    if services.db.is_paused(connection_id, chat_id):
-        services.event(f"{services.chat_names.get(chat_id, chat_id)}: «{short(text, 60)}» — пока бот ждал, "
-                       "чат встал на паузу (менеджер ответил сам) — молчу")
-        return
-    try:
-        await answer_client(bot, services, connection_id, chat_id, text, client)
-    except Exception:  # noqa: BLE001 — фоновая задача: ошибку только в лог
-        log.exception("Не удалось ответить в чате %s", chat_id)
+        self.timers.pop(key, None)
+        try:
+            await flush_messages(bot, services, self, key)
+        except Exception:
+            log.exception("Не удалось обработать сохранённый вопрос Telegram")
+            if key not in self.timers:
+                self.schedule(bot, services, key, 5)
+
+    async def restore(self, bot, services, **kwargs):
+        inbox = services.db.telegram_inbox
+        inbox.reconcile_delivery()
+        for key in inbox.keys():
+            self.schedule(bot, services, tuple(key), float(services.current()["merge_seconds"]))
+
+    async def stop(self, **kwargs):
+        tasks = list(self.tasks)
+        self.timers.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def flush_messages(bot, services, buffer, key):
+    inbox = services.db.telegram_inbox
+    async with services.chat_lock(*key):
+        inbox.reconcile_delivery(key)
+        rows = inbox.pending(key)
+        # Только в памяти сохраняем исходный текст (например телефон для карточки).
+        # После перезапуска используются маскированный вопрос и известное имя чата.
+        mids = [row["mid"] for row in rows]
+        live = buffer.live.pop(key, {})
+        if not rows:
+            return
+        client = live.get(mids[-1], ("", services.chat_names.get(key[1], "")))[1]
+        text = "\n".join(live.get(row["mid"], (row["text"], ""))[0] for row in rows)
+        if services.db.is_paused(*key):
+            services.db.log_dialog(connection_id=key[0], chat_id=key[1], question=text, answer="", decision="escalate",
+                                   reason="manager_takeover", confidence=0, status=D.ESCALATED, sources=[],
+                                   latency_ms=0, mode=rows[-1]["mode"], kb_version=services.kb_version,
+                                   before_commit=lambda dialog: inbox.mark_delivery(key, mids, dialog))
+        else:
+            stale = time.time() - rows[-1]["sent_at"] > services.settings.stale_message_minutes * 60
+            draft = stale or any(row["mode"] == "draft" for row in rows)
+            await _answer_client(bot, services, *key, text, client, batch=(key, mids), force_draft=draft)
+        inbox.finish(key, mids)
+
+
+async def retry_storage(handler, event, data):
+    """SQLite временно недоступна: polling не должен подтвердить это событие."""
+    while True:
+        try:
+            return await handler(event, data)
+        except sqlite3.OperationalError:
+            if event.event_type not in {"business_message", "edited_business_message", "deleted_business_messages"}:
+                raise
+            log.exception("Telegram ждёт записи события в SQLite")
+            await asyncio.sleep(2)
 
 
 async def answer_client(bot: Bot, services: Services, connection_id: str, chat_id: int, text: str,
@@ -317,12 +388,26 @@ async def answer_client(bot: Bot, services: Services, connection_id: str, chat_i
 
 
 async def _answer_client(bot: Bot, services: Services, connection_id: str, chat_id: int, text: str,
-                         client: str = "") -> None:
-    conn = services.db.get_connection(connection_id)
+                         client: str = "", *, batch=None, force_draft=False) -> None:
+    inbox = services.db.telegram_inbox
+
+    def current():
+        if batch and (chat_id in services.privacy.erased or not inbox.active(*batch)):
+            return None
+        return services.db.get_connection(connection_id)
+
+    conn = current()
     if not conn or not conn.enabled or not conn.approved or conn.mode in D.SILENT_MODES:
         return
-    out = await process_client_message(services, conn, chat_id, text, client)
-    conn = services.db.get_connection(connection_id)
+    if force_draft:
+        conn = replace(conn, mode="draft")
+    checkpoint = (lambda dialog_id: inbox.mark_delivery(*batch, dialog_id)) if batch else None
+    out = await process_client_message(services, conn, chat_id, text, client, current_connection=current,
+                                       before_commit=checkpoint)
+    if checkpoint and not out.dialog_id:
+        with services.db.conn:
+            checkpoint(None)
+    conn = current()
     if not conn or not conn.enabled or not conn.approved or conn.mode in D.SILENT_MODES:
         return
     outcome = ("бот ответил сам" if out.to_client and not out.to_manager
@@ -335,6 +420,9 @@ async def _answer_client(bot: Bot, services: Services, connection_id: str, chat_
             out.to_manager = out.to_manager.replace(HOLDING_SENT, "")
     services.event(outcome)
 
+    url = await manager_booking_url(services, text) if out.dialog_id else ""
+    link_row = [InlineKeyboardButton(text=BOOKING_LABEL, url=url)] if url else []
+    link_markup = InlineKeyboardMarkup(inline_keyboard=[link_row]) if link_row else None
     sent = False
     if out.to_client:
         sent = conn.can_reply and await send_to_client(bot, services, conn.id, chat_id, out.to_client)
@@ -348,13 +436,18 @@ async def _answer_client(bot: Bot, services: Services, connection_id: str, chat_
                            "с Telegram или прошло 24 часа) — передан менеджеру")
             await safe_send(bot, conn.owner_chat_id,
                             f"Не получилось отправить ответ клиенту {client}, ответьте сами.\n\nВопрос клиента:\n«{text}»",
-                            services=services, connection_id=conn.id)
+                            services=services, connection_id=conn.id, reply_markup=link_markup)
+    if sent and link_markup and not out.to_manager and not out.notice:
+        await safe_send(bot, conn.owner_chat_id, f"{client} спрашивает о размещении:\n«{text}»",
+                        reply_markup=link_markup, services=services, connection_id=conn.id)
     if out.notice and sent:
         services.event(f"{services.chat_names.get(chat_id, chat_id)}: клиент готов к заказу — сообщил менеджеру")
-        await safe_send(bot, conn.owner_chat_id, out.notice, services=services, connection_id=conn.id)
+        await safe_send(bot, conn.owner_chat_id, out.notice, reply_markup=link_markup, services=services, connection_id=conn.id)
     if out.to_manager:
         card = out.to_manager if sent or not out.to_client else out.to_manager.replace(HOLDING_SENT, HOLDING_NOT_SENT)
         markup = draft_keyboard(out.dialog_id) if out.with_buttons else None
+        if link_row:
+            markup = InlineKeyboardMarkup(inline_keyboard=[*(markup.inline_keyboard if markup else []), link_row])
         await safe_send(bot, conn.owner_chat_id, card, reply_markup=markup, services=services, connection_id=conn.id)
 
 
@@ -366,7 +459,7 @@ async def on_draft_decision(cb: CallbackQuery, bot: Bot, services: Services) -> 
         await cb.answer("Черновик уже обработан.")
         return
     conn = services.db.get_connection(dialog["connection_id"])
-    if not conn or cb.from_user.id != conn.owner_user_id:
+    if not conn or not conn.approved or conn.id.startswith("max:") or cb.from_user.id != conn.owner_user_id:
         await cb.answer("Нет доступа.")
         return
     if conn.mode in D.SILENT_MODES:
@@ -410,7 +503,7 @@ async def on_manager_edit(message: Message, bot: Bot, services: Services) -> Non
         await message.answer("Этот черновик уже обработан.")
         return
     conn = services.db.get_connection(dialog["connection_id"])
-    if not conn or message.from_user.id != conn.owner_user_id:
+    if not conn or not conn.approved or conn.id.startswith("max:") or message.from_user.id != conn.owner_user_id:
         return
     if conn.mode in D.SILENT_MODES:
         await message.answer(("Бот выключен" if conn.mode == "off" else "Включено наблюдение")
@@ -450,13 +543,18 @@ async def on_start(message: Message, services: Services) -> None:
     )
 
 
+def telegram_connections(services: Services, owner: int) -> list[D.Connection]:
+    return [c for c in services.db.connections()
+            if c.approved and c.owner_user_id == owner and not c.id.startswith("max:")]
+
+
 async def on_mode(message: Message, command: CommandObject, services: Services) -> None:
     mode = (command.args or "").strip().lower()
     mode = D.MODE_ALIASES.get(mode, mode)  # «/mode watch» — прежнее имя наблюдения
     if mode not in D.MODES:
         await message.answer("Укажите режим: /mode off, /mode observe, /mode draft или /mode auto")
         return
-    n = services.db.set_mode(mode, owner_user_id=message.from_user.id)
+    n = sum(services.db.set_mode(mode, connection_id=c.id) for c in telegram_connections(services, message.from_user.id))
     if n:
         services.event(f"Менеджер включил режим: {mode_name(mode)}")
         await message.answer(f"Режим: {mode_name(mode)}." + (OBSERVE_NOTE if mode == D.OBSERVE else ""))
@@ -540,9 +638,8 @@ def build_candidates_message(services: Services, conn: D.Connection) -> tuple[st
 async def on_candidate_decision(cb: CallbackQuery, services: Services) -> None:
     _, action, candidate_id = cb.data.split(":")
     row = services.db.get_candidate(int(candidate_id))
-    conn = services.db.get_connection(row["connection_id"]) if row and row["connection_id"] else None
-    owners = {conn.owner_user_id} if conn else {c.owner_user_id for c in services.db.connections() if c.approved}
-    if not row or cb.from_user.id not in owners:
+    owned = telegram_connections(services, cb.from_user.id)
+    if not row or not owned or (row["connection_id"] and not any(c.id == row["connection_id"] for c in owned)):
         await cb.answer("Нет доступа.")
         return
     if row["status"] != "new":
@@ -578,7 +675,7 @@ async def summary_loop(bot: Bot, services: Services) -> None:
 async def on_flag(cb: CallbackQuery, services: Services) -> None:
     dialog = services.db.get_dialog(int(cb.data.split(":")[1]))
     conn = services.db.get_connection(dialog["connection_id"]) if dialog else None
-    if not conn or cb.from_user.id != conn.owner_user_id:
+    if not conn or not conn.approved or conn.id.startswith("max:") or cb.from_user.id != conn.owner_user_id:
         await cb.answer("Нет доступа.")
         return
     services.db.flag_dialog(dialog["id"], True)
@@ -592,7 +689,7 @@ def short(text: str, limit: int) -> str:
 
 async def on_resume(message: Message, services: Services) -> None:
     """Снять паузы во всех чатах менеджера: бот снова отвечает клиентам."""
-    conns = [c for c in services.db.connections() if c.owner_user_id == message.from_user.id and c.approved]
+    conns = telegram_connections(services, message.from_user.id)
     if not conns:
         await message.answer("Сначала подключите бота: Настройки → Автоматизация чатов.")
         return
@@ -602,7 +699,7 @@ async def on_resume(message: Message, services: Services) -> None:
 
 
 async def on_status(message: Message, services: Services) -> None:
-    if not services.db.is_approved_owner(message.from_user.id):
+    if not telegram_connections(services, message.from_user.id):
         await message.answer("Статистика доступна только менеджеру, который подключил бота.")
         return
     s = services.db.stats()
@@ -749,6 +846,10 @@ def make_bot(settings) -> Bot:
 def build_dispatcher(services: Services) -> Dispatcher:
     dp = Dispatcher()
     dp["services"] = services
-    dp["buffer"] = MessageBuffer()
+    buffer = TelegramBuffer()
+    dp["buffer"] = buffer
+    dp.update.outer_middleware(retry_storage)
+    dp.startup.register(buffer.restore)
+    dp.shutdown.register(buffer.stop)
     dp.include_router(make_router())
     return dp
