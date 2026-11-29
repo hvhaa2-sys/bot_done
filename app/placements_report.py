@@ -226,12 +226,34 @@ def deals_body(rows, first, today, basis, venue, group="mall", member=""):
     return body + f'</tbody></table><p><strong>Итого по указанным ценам — {deal_total(amounts)}</strong></p>'
 
 
+def personal_body(rows, first, today):
+    month = first.isoformat()[:7]
+    body = month_picker(first, today, view="mine")
+    if not rows:
+        return body + "<p>За этот месяц у вас пока нет продаж и броней.</p>"
+    sold = [r["sale_kopecks"] for r in rows if r["kind"] == "booked"]
+    total = deal_total(sold) if sold else rubles(0, display=True)
+    body += (f'<p>По месяцу начала размещения</p><div class="rep-total"><strong>{total}</strong></div>'
+             f'<p>Подтверждённые продажи · {len(sold)}<br>Предварительные брони · {len(rows)-len(sold)}</p>'
+             f'<div class="rep-actions"><a href="{href(view="mine", month=month, download="csv")}">Скачать мои записи (CSV)</a></div>')
+    labels = ("ТЦ и место", "Кампания", "Период", "Статус", "Стоимость")
+    body += '<table class="deals" aria-label="Мои записи"><thead><tr>' + "".join(
+        f'<th scope="col">{label}</th>' for label in labels) + "</tr></thead><tbody>"
+    for row in rows:
+        url = href(view="booking", code=row["code"], month=month, edit=row["id"]) + "#booking"
+        cells = (escape(row["title"]), f'<a href="{url}">{escape(row["reference"])}</a>',
+                 f'{date_ru(row["starts"])} — {date_ru(row["ends"])}', STATES[row["kind"]],
+                 rubles(row["sale_kopecks"], display=True))
+        body += "<tr>" + "".join(f'<td data-label="{label}">{value}</td>' for label, value in zip(labels, cells)) + "</tr>"
+    return body + "</tbody></table>"
+
+
 def csv_bytes(rows):
     output = io.StringIO(newline="")
     writer = csv.writer(output, delimiter=";")
     writer.writerow(("ID записи", "ТЦ", "Носитель", "Код места", "Формат", "Кампания",
                      "Статус", "Начало", "Окончание включительно", "Дата подтверждения", "Кто внёс последнее изменение",
-                     "Менеджер продажи", "Стоимость продажи, ₽"))
+                     "Менеджер продажи", "Стоимость продажи, ₽", "Источник"))
     def text_cell(value):
         if isinstance(value, str) and (value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n"))):
             return "'" + value
@@ -242,7 +264,8 @@ def csv_bytes(rows):
         values = (row["id"], venue, row["title"].removeprefix(venue + " · "), row["code"], FORMATS[row["medium"]],
                   row["reference"], STATES[row["kind"]], date_ru(row["starts"]), date_ru(row["ends"]),
                   date_ru(row["confirmed_on"]) if row["confirmed_on"] else "", row["actor"],
-                  row["seller"], rubles(row["sale_kopecks"]))
+                  row["seller"], rubles(row["sale_kopecks"]),
+                  {"paper": "С бумажного листка", "registry": "Реестр"}.get(row["source"], ""))
         # Названия кампаний и площадок — текст, даже если их ввели со знаком формулы.
         writer.writerow([text_cell(value) for value in values])
     return output.getvalue().encode("utf-8-sig")

@@ -50,6 +50,13 @@ class UnverifiedMove(ValueError):
     """На новый период нет действующей сверки."""
 
 
+class UnverifiedSale(ValueError):
+    def __init__(self, first: date, last: date):
+        fmt = "%d.%m.%Y" if first.year != last.year else "%d.%m"
+        super().__init__(f"Даты {first:{fmt}}–{last:{fmt}} не сверены. "
+                         "Сверьте место с листком или отметьте, что переносите запись с листка.")
+
+
 def sale_details(seller: str, price: str) -> tuple[str | None, int | None]:
     seller = " ".join(seller.split())
     if len(seller) > 64:
@@ -194,6 +201,9 @@ class Placements:
             if "role" not in {r["name"] for r in db.execute("PRAGMA table_info(placement_editors)")}:
                 db.execute("ALTER TABLE placement_editors ADD COLUMN role TEXT NOT NULL DEFAULT 'manager'")
             bookings = {r["name"] for r in db.execute("PRAGMA table_info(placement_bookings)")}
+            if "source" not in bookings:
+                # У ранее созданных записей происхождение неизвестно.
+                db.execute("ALTER TABLE placement_bookings ADD COLUMN source TEXT CHECK(source IN ('registry','paper'))")
             if "confirmed_on" not in bookings:
                 db.execute("ALTER TABLE placement_bookings ADD COLUMN confirmed_on TEXT")
             if "seller" not in bookings:
@@ -314,7 +324,7 @@ class Placements:
     def save(self, code: str, start: str, end: str, kind: str, reference: str, actor: str,
              entry_id: int = 0, revision: int = 0, *, today: date | None = None,
              sale: tuple[str | None, int | None] | None = None, guest: bool = False,
-             request_key: str = "", legacy_form: bool = False, from_picker: bool = False):
+             request_key: str = "", legacy_form: bool = False, from_picker: bool = False, transfer: bool = False):
         first, last = period(start, end)
         start, end = first.isoformat(), last.isoformat()
         if kind not in STATES or (kind == "cancelled" and not entry_id):
@@ -330,7 +340,10 @@ class Placements:
             if request_key and not entry_id:
                 if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", request_key):
                     raise ValueError("Обновите форму бронирования.")
-                digest = hashlib.sha256(json.dumps([code, start, end, kind, reference, sale]).encode()).hexdigest()
+                payload = [code, start, end, kind, reference, sale]
+                if transfer:
+                    payload.append("paper")  # Сохраняем совместимость с ключами обычных записей из старых форм.
+                digest = hashlib.sha256(json.dumps(payload).encode()).hexdigest()
                 previous = db.execute("SELECT id,request_digest FROM placement_bookings WHERE created_by=? AND request_key=?",
                                       (actor, request_key)).fetchone()
                 if previous:
@@ -343,6 +356,7 @@ class Placements:
                               (code, start, end, kind, reference, actor)).fetchone():
                     raise ValueError("Такая запись уже есть. Проверьте календарь.")
             current = None
+            now = today or date.today()
             if entry_id:
                 current = db.execute("SELECT * FROM placement_bookings WHERE id=? AND code=?", (entry_id, code)).fetchone()
                 if current is None:
@@ -353,7 +367,6 @@ class Placements:
                     raise RevisionConflict("Запись уже изменилась. Сверьте изменения перед сохранением.")
                 dates_changed = (start, end) != (current["starts"], current["ends"])
                 if kind != "cancelled" and (dates_changed or current["kind"] == "cancelled"):
-                    now = today or date.today()
                     if first < now and (current["kind"] == "cancelled" or start < current["starts"]
                                         or min(last, now - timedelta(days=1)).isoformat() > current["ends"]):
                         raise ValueError("Новые дни размещения должны начинаться сегодня или позже.")
@@ -363,9 +376,14 @@ class Placements:
                             raise UnverifiedMove("Новый период не подтверждён сверкой. Исходная запись сохранена.")
                         if slots <= 0:
                             raise ValueError("На новые даты нет свободного места. Исходная запись сохранена.")
-            if from_picker and not entry_id:
-                slots, _ = self._period_options(db, code, first, last, today or date.today())
-                if not slots:
+            confirming_hold = current is not None and current["kind"] == "hold" and kind == "booked"
+            if (not entry_id or confirming_hold) and not transfer:
+                if last < now:
+                    raise ValueError("Это прошедший период. Для записи с листка отметьте «Переношу запись с бумажного листка».")
+                slots, _ = self._period_options(db, code, max(first, now), last, now, exclude=entry_id)
+                if slots is None:
+                    raise UnverifiedSale(first, last)
+                if slots <= 0 and from_picker:
                     raise ValueError("Свободное место на весь период уже не подтверждено. Повторите подбор по датам.")
             if kind != "cancelled":
                 if place["medium"] == "static":
@@ -378,15 +396,18 @@ class Placements:
                         peak = peak_bookings(db, code, max(start, check["starts"]), min(end, check["ends"]), exclude=entry_id)
                         if check["capacity"] is not None and peak >= check["capacity"]:
                             raise ValueError("На часть этих дат все места для роликов заняты.")
-            confirmed = (today or date.today()).isoformat() if kind == "booked" else None
+            confirmed = now.isoformat() if kind == "booked" else None
             if entry_id:
                 db.execute("""UPDATE placement_bookings SET starts=?, ends=?, kind=?, reference=?, actor=?,
                            confirmed_on=CASE WHEN kind='booked' AND ?='booked' THEN confirmed_on ELSE ? END,
-                           revision=revision+1 WHERE id=?""", (start, end, kind, reference, actor, kind, confirmed, entry_id))
+                           source=CASE WHEN ? THEN 'paper' ELSE source END,
+                           revision=revision+1 WHERE id=?""",
+                           (start, end, kind, reference, actor, kind, confirmed, confirming_hold and transfer, entry_id))
             else:
                 entry_id = db.execute("""INSERT INTO placement_bookings(code,starts,ends,kind,reference,actor,confirmed_on,
-                                      created_by,request_key,request_digest) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                                      (code, start, end, kind, reference, actor, confirmed, actor, request_key or None, digest)).lastrowid
+                                      created_by,request_key,request_digest,source) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                                      (code, start, end, kind, reference, actor, confirmed, actor, request_key or None,
+                                       digest, "paper" if transfer else "registry")).lastrowid
             # При подтверждении предлагаем автора брони, если он зарегистрирован как менеджер.
             # В старых записях без автора последний редактор может быть другим человеком.
             promoting = kind == "booked" and (current is None or current["kind"] != "booked")
@@ -444,9 +465,13 @@ class Placements:
                                 WHERE kind='booked' AND confirmed_on IS NULL""").fetchone()[0] if by_confirmation else 0
         return rows, undated
 
-    def sales_lines(self, first: date, by_confirmation: bool, venue: str, metric: str):
+    def sales_lines(self, first: date, by_confirmation: bool, venue: str, metric: str, *, owner: str | None = None):
         period_sql, dates = report_period(first, by_confirmation)
         conditions, params = [], list(dates)
+        if owner is not None:
+            # Бронь до назначения продавца относится к её автору. Последний редактор владельца не меняет.
+            conditions.append("COALESCE(NULLIF(b.seller,''), CASE WHEN b.kind='hold' THEN b.created_by END)=?")
+            params.append(owner)
         if venue:
             conditions.append("COALESCE(NULLIF(p.venue, ''), 'Без ТЦ')=?")
             params.append(venue)
@@ -464,7 +489,7 @@ class Placements:
         with self.connection() as db:
             # В where только фиксированные условия выше, все значения передаются через params.
             return db.execute(f"""SELECT p.venue,p.medium,p.code,p.title,b.id,b.reference,b.kind,
-                                  b.starts,b.ends,b.confirmed_on,b.actor,b.seller,b.sale_kopecks
+                                  b.starts,b.ends,b.confirmed_on,b.actor,b.seller,b.sale_kopecks,b.source
                            FROM ({period_sql}) b JOIN placement_places p ON p.code=b.code{where}
                            ORDER BY p.venue,p.title,b.starts,b.id""", params).fetchall()  # nosec B608
 

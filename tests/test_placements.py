@@ -38,7 +38,7 @@ def test_five_editors_share_calendar_and_bot_sees_changes(setup):
     admin, services = setup
     editors = [login_editor(admin, f"Менеджер {i}") for i in range(1, 6)]
     assert asyncio.run(services.answer(QUERY)).decision == "escalate"
-    assert editors[0].post("/placements/save", data=BOOK).status_code == 200
+    assert editors[0].post("/placements/save", data={**BOOK, "transfer":"1"}).status_code == 200
     assert editors[1].post("/placements/verify", data=DATES).status_code == 200
     for client in editors:
         assert "Учебная кампания" in client.get("/placements", params={"code": "ДП-Ф2", "month": "2026-12"}).text
@@ -91,9 +91,11 @@ def test_concurrent_requests_and_restart(setup):
     _, services = setup
     cal = services.placements
 
+    cal.verify("ДП-Ф1", "2026-12-10", "2026-12-11", "Тест", TODAY)
+
     def put(i):
         try:
-            cal.save("ДП-Ф1", "2026-12-10", "2026-12-11", "booked", "Тест", str(i))
+            cal.save("ДП-Ф1", "2026-12-10", "2026-12-11", "booked", "Тест", str(i), today=TODAY)
             return True
         except ValueError:
             return False
@@ -165,6 +167,7 @@ def test_old_registry_survives_migration_and_reseeding(tmp_path):
     place, = [p for p in again.places() if p["code"] == "ДП-Ф2"]
     assert (place["medium"], place["venue"], place["checked_on"]) == ("static", "ДЕПО", "2026-11-25")
     assert again.entries("ДП-Ф2")[0]["reference"] == "Тест"
+    assert again.entries("ДП-Ф2")[0]["source"] is None
     assert again.editor("test-credential") == "М"
     assert len([p for p in again.places() if p["code"] == "ВР-Э2"]) == 1
 
@@ -174,9 +177,9 @@ def test_screen_peak_over_period_edits_and_parallel_managers(setup):
     reg = svc.placements
     code = SCREEN_DATES["code"]
     def save(day, end, **edit):
-        reg.save(code, f"2026-12-{day}", f"2026-12-{end}", "booked", "Ролик", "Тест", **edit)
-    save("10", "10")
-    save("12", "12")
+        reg.save(code, f"2026-12-{day}", f"2026-12-{end}", "booked", "Ролик", "Тест", today=TODAY, **edit)
+    save("10", "10", transfer=True)
+    save("12", "12", transfer=True)
     def ask(q=QUESTION):
         return asyncio.run(svc.answer(q))
     assert ask().decision == "escalate"
@@ -208,7 +211,8 @@ def test_screen_navigation_manager_capacity_and_day_display(setup):
     admin, services = setup
     editor = login_editor(admin, "Пилот")
     page = editor.get("/placements", params={"view":"booking","venue":"ВЕЕР Молл","medium":"screen","month":"2026-12"})
-    assert 'value="ВР-Э2"' in page.text and 'value="ДП-Ф1"' not in page.text
+    navigation = page.text.split('Рекламное место<select name="code"', 1)[1].split("</select>", 1)[0]
+    assert 'value="ВР-Э2"' in navigation and 'value="ДП-Ф1"' not in navigation
     assert "Всего мест для роликов" in page.text
     assert editor.post("/placements/verify", data={**SCREEN_DATES,"capacity":0}).status_code == 400
     assert editor.post("/placements/verify", data={**SCREEN_DATES,"capacity":3}).status_code == 200
@@ -230,11 +234,11 @@ def test_december_catalog_lists_only_confirmed_free_days_and_updates_after_cance
     reader = login_editor(admin, "Каталог")
     params = {"month": "2026-12", "free": "1"}
     reg.verify("ДП-Ф2", "2026-11-21", "2027-01-02", "Менеджер", TODAY)
-    reg.save("ДП-Ф2", "2026-11-29", "2026-12-02", "hold", "Ноябрьская кампания", "Менеджер")
-    reg.save("ДП-Ф2", "2026-12-10", "2026-12-12", "booked", "Кампания", "Менеджер")
+    reg.save("ДП-Ф2", "2026-11-29", "2026-12-02", "hold", "Ноябрьская кампания", "Менеджер", today=TODAY)
+    reg.save("ДП-Ф2", "2026-12-10", "2026-12-12", "booked", "Кампания", "Менеджер", today=TODAY)
     reg.verify("ВР-Э2", "2026-12-10", "2026-12-14", "Менеджер", TODAY, capacity=2)
-    reg.save("ВР-Э2", "2026-12-10", "2026-12-14", "hold", "Первый ролик", "Менеджер")
-    reg.save("ВР-Э2", "2026-12-12", "2026-12-14", "booked", "Второй ролик", "Менеджер")
+    reg.save("ВР-Э2", "2026-12-10", "2026-12-14", "hold", "Первый ролик", "Менеджер", today=TODAY)
+    reg.save("ВР-Э2", "2026-12-12", "2026-12-14", "booked", "Второй ролик", "Менеджер", today=TODAY)
     free = reader.get("/placements", params=params).text
     assert ">3–9 дек</a>" in free and ">13–31 дек</a>" in free and ">10–11 дек</a>" in free and "ВР-Э5" not in free
     assert free.count('class="cat-window"') == 3 and 'action="/placements/save"' not in free
@@ -243,8 +247,8 @@ def test_december_catalog_lists_only_confirmed_free_days_and_updates_after_cance
     row = reg.entries("ДП-Ф2")[0]
     reg.save("ДП-Ф2", row["starts"], row["ends"], "cancelled", "Отмена", "Менеджер", row["id"], row["revision"])
     assert ">1–9 дек</a>" in reader.get("/placements", params=params).text
-    reg.save("ДП-Ф2", "2026-12-01", "2026-12-09", "hold", "А", "Менеджер")
-    reg.save("ДП-Ф2", "2026-12-13", "2027-01-02", "booked", "Б", "Менеджер")
+    reg.save("ДП-Ф2", "2026-12-01", "2026-12-09", "hold", "А", "Менеджер", today=TODAY)
+    reg.save("ДП-Ф2", "2026-12-13", "2027-01-02", "booked", "Б", "Менеджер", today=TODAY)
     assert "Занято" in reader.get("/placements", params={"venue":"ДЕПО", "month":"2026-12"}).text
     assert "ДП-Ф2" not in reader.get("/placements", params=params).text
 
@@ -354,13 +358,14 @@ def test_report_roles_and_confirmation_dates(tmp_path, monkeypatch):
     assert ">Отчёт</a>" in reporter.get("/placements").text
     assert reporter.get("/kb").status_code == 401
     assert reporter.post("/placements/issue", data={"name":"Ещё","role":"admin"}).status_code == 401
-    reg.save("ДП-Ф1","2026-12-12","2027-01-05","booked","А","Менеджер",today=date(2026,11,27))
-    reg.save("ВР-Э2","2026-12-15","2026-12-20","hold","Б","Менеджер")
+    reg.verify("ВР-Э2", "2026-12-15", "2026-12-20", "Менеджер", date(2026,11,27), 1)
+    reg.save("ДП-Ф1","2026-12-12","2027-01-05","booked","А","Менеджер",today=date(2026,11,27), transfer=True)
+    reg.save("ВР-Э2","2026-12-15","2026-12-20","hold","Б","Менеджер", today=date(2026,11,27))
     entry, = reg.entries("ВР-Э2")
     book = dict(code="ВР-Э2",start="2026-12-15",end="2026-12-20",kind="booked",
                 reference="Б",entry_id=entry["id"],revision=entry["revision"])
     assert reporter.post("/placements/save",data=book).status_code == 200
-    reg.save("ВР-Э5","2026-12-21","2026-12-25","hold","В","Менеджер")
+    reg.save("ВР-Э5","2026-12-21","2026-12-25","hold","В","Менеджер", transfer=True)
     def counts(month, confirm):
         rows, unknown = reg.sales_report(date(2026 if month>=11 else 2027,month,1),confirm)
         return sum(row["sold"] for row in rows),sum(row["holds"] for row in rows),unknown
@@ -409,10 +414,10 @@ def test_sales_drilldown_and_csv_match_summary_and_permissions(tmp_path, monkeyp
         ("ДП-Ф4", "08", "09", "hold", "Отмена"),
     ]
     for code, start, end, kind, campaign in rows:
-        reg.save(code, f"2026-12-{start}", f"2026-12-{end}", kind, campaign, "Менеджер", today=date(2026,11,28))
+        reg.save(code, f"2026-12-{start}", f"2026-12-{end}", kind, campaign, "Менеджер", today=date(2026,11,28), transfer=True)
     entry, = reg.entries("ДП-Ф4")
     reg.save("ДП-Ф4", entry["starts"], entry["ends"], "cancelled", "Отмена", "Менеджер", entry["id"], entry["revision"])
-    reg.save("ВР-Э5", "2027-01-01", "2027-01-05", "booked", "Январь", "Менеджер", today=date(2026,12,5))
+    reg.save("ВР-Э5", "2027-01-01", "2027-01-05", "booked", "Январь", "Менеджер", today=date(2026,12,5), transfer=True)
     addr = "/placements"
     params = {"view":"report", "month":"2026-12"}
     reporter = AdminClient(admin.app)
@@ -467,7 +472,7 @@ def test_deal_prices_attribution_totals_and_access(tmp_path, monkeypatch):
     reporter.post("/placements/login", data={"mode":"admin", "key":reg.issue("Руководитель", role="admin")})
     manager = login_editor(admin, "Другой сотрудник")
     save, report = "/placements/save", "/placements?view=report&metric=deals&month=2026-12"
-    deal = {**BOOK, "kind":"booked", "end":"2027-01-03", "seller":"Катя", "price":"25 000,50"}
+    deal = {**BOOK, "transfer":"1", "kind":"booked", "end":"2027-01-03", "seller":"Катя", "price":"25 000,50"}
     bad = reporter.post(save, data={**deal, "price":"25000,001"})
     assert bad.status_code == 400 and 'value="25000,001"' in bad.text and reg.entries(BOOK["code"]) == []
     assert reporter.post(save, data=deal).status_code == 200
@@ -529,8 +534,8 @@ def test_calendar_suggests_first_verified_window_of_same_length(setup):
     code = "ДП-Ф3"
     today = svc.local_now().date()
     reg.verify(code, "2026-12-01", "2027-01-04", "Проверил", today)
-    reg.save(code, "2026-12-25", "2026-12-27", "booked", "Кампания", "Редактор")
-    reg.save(code, "2026-12-30", "2027-01-01", "hold", "Бронь", "Редактор")
+    reg.save(code, "2026-12-25", "2026-12-27", "booked", "Кампания", "Редактор", today=TODAY)
+    reg.save(code, "2026-12-30", "2027-01-01", "hold", "Бронь", "Редактор", today=TODAY)
     def ask():
         return asyncio.run(svc.answer("Свободен ДП-Ф3 с 25 по 27 декабря?"))
     reply = ask()
@@ -541,7 +546,7 @@ def test_calendar_suggests_first_verified_window_of_same_length(setup):
     assert "28.12.2026 — 30.12.2026" in ask().text
     reg.verify(code, "2026-12-01", "2026-12-29", "Проверил", today)
     assert "28.12.2026 — 30.12.2026" in ask().text
-    reg.save(code, "2026-12-28", "2027-01-04", "hold", "Последние дни", "Редактор")
+    reg.save(code, "2026-12-28", "2027-01-04", "hold", "Последние дни", "Редактор", today=TODAY)
     assert "свободного окна на тот же срок пока нет" in ask().text
     svc.local_now = lambda: datetime(2026, 12, 8, 12)
     assert ask().decision == "escalate"
@@ -559,7 +564,7 @@ def test_screen_suggestions_match_daily_capacity_for_every_period(setup):
     reg.verify(code, days[0].isoformat(), days[-1].isoformat(), "Сверка", today, 3)
     bookings = [(0, 4), (0, 0), (0, 1), (2, 3), (3, 6), (7, 10), (8, 8), (8, 8)]
     for start, end in bookings:
-        reg.save(code, days[start].isoformat(), days[end].isoformat(), "hold", "Кампания", "Менеджер")
+        reg.save(code, days[start].isoformat(), days[end].isoformat(), "hold", "Кампания", "Менеджер", today=TODAY)
     slots = [3 - sum(a <= d <= b for a, b in bookings) for d in range(len(days))]
     for a in range(len(days)):
         for b in range(a, len(days)):
@@ -580,9 +585,9 @@ def test_overlapping_checks_keep_independent_capacity_and_freshness(setup):
     reg.verify(code, "2027-01-01", "2027-01-31", "Б", TODAY, 3)
     reg = Placements(reg.path)
     assert reg.free_slots(code, first, last, TODAY) == 1
-    reg.save(code, first.isoformat(), last.isoformat(), "booked", "Зима", "А")
+    reg.save(code, first.isoformat(), last.isoformat(), "booked", "Зима", "А", today=TODAY)
     with pytest.raises(ValueError, match="заняты"):
-        reg.save(code, first.isoformat(), last.isoformat(), "booked", "Дубль места", "Б")
+        reg.save(code, first.isoformat(), last.isoformat(), "booked", "Дубль места", "Б", today=TODAY)
     assert reg.free_slots(code, last, last, TODAY) == 2
     assert reg.period_options(code, first, last, TODAY) == (0, (last, date(2027,1,2)))
     reg.verify(code, "2026-12-20", "2026-12-25", "В", date(2026,12,1), 4)
@@ -621,7 +626,7 @@ def test_repeated_screen_sale_is_one_operation_and_one_amount(setup):
     row, = reg.entries(code)
     assert row["sale_kopecks"] == 1250000
     assert admin.post("/placements/save",data={**sale,"price":"9000"}).status_code == 409
-    reg.save(code,row["starts"],row["ends"],"booked","Обновлено","Коллега",row["id"],row["revision"])
+    reg.save(code,row["starts"],row["ends"],"booked","Обновлено","Коллега",row["id"],row["revision"], today=TODAY)
     assert submit() == 200
     assert len(reg.entries(code)) == 1
     fresh = re.search(r'name="request_key" value="([^"]+)"', admin.get("/placements",params={"code":code}).text)[1]
@@ -635,7 +640,7 @@ def test_date_search_prefill_filter_and_race(setup):
     admin, svc = setup
     reg = svc.placements
     reg.verify("ДП-Ф1","2026-12-01","2026-12-31","А",TODAY)
-    reg.save("ДП-Ф1","2026-12-10","2026-12-12","hold","Занято","А")
+    reg.save("ДП-Ф1","2026-12-10","2026-12-12","hold","Занято","А", today=TODAY)
     params = {"start":"2026-12-10","end":"2026-12-12","venue":"ДЕПО"}
     page = admin.get("/placements",params=params).text
     link = re.search(r'<a class="cat-link" href="([^"]+)">Выбрать 13.12.2026 — 15.12.2026',page)[1]
@@ -645,7 +650,7 @@ def test_date_search_prefill_filter_and_race(setup):
     empty = admin.get("/placements", params={**params, "free":1}).text
     assert "Требуют сверки: 4 из 5" in empty and "Выбрать 13.12.2026 — 15.12.2026" in empty
     assert "Окончание должно" in admin.get("/placements",params={**params,"end":"2026-12-01"}).text
-    reg.save("ДП-Ф1","2026-12-14","2026-12-14","hold","Другой менеджер","Б")
+    reg.save("ДП-Ф1","2026-12-14","2026-12-14","hold","Другой менеджер","Б", today=TODAY)
     result = admin.post("/placements/save",data={"code":"ДП-Ф1","reference":"Кампания А","kind":"hold",
                         "start":"2026-12-13","end":"2026-12-15","from_picker":1})
     assert result.status_code == 409 and 'value="Кампания А"' in result.text
@@ -656,7 +661,7 @@ def test_chart_filtered_deals_match_csv_and_roles(setup):
     admin, svc = setup
     reg = svc.placements
     for code, seller, price in [("ДП-Ф1","А",1250050),("ДП-Ф3","Б",None),("ВР-Э2","Б",500000)]:
-        reg.save(code,"2026-12-10","2026-12-15","booked",code,"Редактор",sale=(seller,price))
+        reg.save(code,"2026-12-10","2026-12-15","booked",code,"Редактор",sale=(seller,price), transfer=True)
     params = {"view":"report","metric":"deals","group":"seller","member":"Б","month":"2026-12"}
     html = admin.get("/placements",params=params).text
     assert "Сделки · Б" in html and "5\xa0000\xa0₽" in html and "(без цены: 1)" in html
@@ -674,8 +679,8 @@ def test_closest_window_after_new_year_returns_to_original_filtered_search(setup
     reg = svc.placements
     code = "ВР-Э2"
     reg.verify(code, "2026-12-28", "2027-01-20", "А", TODAY, capacity=1)
-    reg.save(code, "2026-12-28", "2027-01-02", "hold", "Декабрь", "А")
-    reg.save(code, "2027-01-03", "2027-01-05", "booked", "Январь", "Б")
+    reg.save(code, "2026-12-28", "2027-01-02", "hold", "Декабрь", "А", today=TODAY)
+    reg.save(code, "2027-01-03", "2027-01-05", "booked", "Январь", "Б", today=TODAY)
     search = dict(venue="ВЕЕР Молл", medium="screen", start="2026-12-29", end="2026-12-31", free="1")
     empty = admin.get("/placements", params=search).text
     url = unescape(re.search(r'href="([^"]+)">Выбрать 06.01.2027 — 08.01.2027', empty)[1])
@@ -711,7 +716,7 @@ def test_month_window_reserves_once_and_preserves_filters_after_a_race(setup):
     admin, svc = setup
     reg = svc.placements
     reg.verify("ДП-Ф3", "2026-12-03", "2026-12-12", "А", TODAY)
-    reg.save("ДП-Ф3", "2026-12-05", "2026-12-06", "booked", "Другая кампания", "Б")
+    reg.save("ДП-Ф3", "2026-12-05", "2026-12-06", "booked", "Другая кампания", "Б", today=TODAY)
     editor = login_editor(admin, "Катя")
     params = dict(month="2026-12", venue="ДЕПО", medium="static")
     page = editor.get("/placements", params=params).text
@@ -724,7 +729,7 @@ def test_month_window_reserves_once_and_preserves_filters_after_a_race(setup):
     fields = {n:unescape(re.search(fr'name="{n}" value="([^"]*)"', form)[1])
               for n in ("code","start","end","view","search","request_key")}
     fields.update(reference="Кампания Кати", kind="hold")
-    reg.save("ДП-Ф3", "2026-12-09", "2026-12-09", "hold", "Коллега успел", "Б")
+    reg.save("ДП-Ф3", "2026-12-09", "2026-12-09", "hold", "Коллега успел", "Б", today=TODAY)
     conflict = editor.post("/placements/save",data=fields)
     assert conflict.status_code == 409 and 'value="Кампания Кати"' in conflict.text
     assert 'class="reserve-panel"' in conflict.text and "Доступность изменилась" in editor.get(url).text
@@ -751,7 +756,7 @@ def test_move_requires_fresh_capacity_excludes_own_slot_and_keeps_original(setup
     row, = reg.entries(code)
     assert (row["ends"], row["revision"], row["confirmed_on"]) == ("2026-12-29", 1, TODAY.isoformat())
     reg.verify(code, "2027-01-01", "2027-01-31", "Б", TODAY, 1)
-    reg.save(code, "2027-01-12", "2027-01-13", "hold", "Другой ролик", "Б")
+    reg.save(code, "2027-01-12", "2027-01-13", "hold", "Другой ролик", "Б", today=TODAY)
     with pytest.raises(ValueError, match="нет свободного"):
         move("2026-12-26", "2027-01-13")
     move("2026-12-26", "2027-01-10")
@@ -766,6 +771,7 @@ def test_unpriced_sales_queue_and_concurrent_price_review(setup):
     reg = svc.placements
     manager = login_editor(admin, "Катя")
     other = login_editor(admin, "Анна")
+    reg.verify(BOOK["code"], DATES["start"], DATES["end"], "Катя", TODAY)
     manager.post("/placements/save", data=BOOK)
     row, = reg.entries(BOOK["code"])
     info = {**BOOK, "entry_id":row["id"], "revision":1, "kind":"booked"}
@@ -790,3 +796,120 @@ def test_unpriced_sales_queue_and_concurrent_price_review(setup):
     assert not reg.sales_lines(date(2027,1,1), False, "", "unpriced")
     assert reg.entries(BOOK["code"])[0]["sale_kopecks"] == 0
     assert BOOK["reference"] in admin.get("/placements?view=report&metric=deals&month=2027-01").text
+
+
+@pytest.mark.parametrize("via", [{}, {"from_picker": "1"}, {"view": "reserve"}], ids=["calendar", "picker", "quick"])
+@pytest.mark.parametrize("guest", [False, True], ids=["katya", "demo"])
+def test_unverified_sale_and_explicit_paper_transfer(tmp_path, monkeypatch, via, guest):
+    import csv
+    import io
+
+    monkeypatch.setenv("PLACEMENTS_PUBLIC_DEMO", str(int(guest)))
+    admin, svc = make_client(tmp_path)
+    svc.local_now = lambda: datetime(2026, 11, 29, 12)
+    reg = svc.placements
+    reg.seed()
+    if guest:
+        katya = AdminClient(admin.app)
+        katya.post("/placements/login", data={"mode":"guest"})
+    else:
+        katya = login_editor(admin, "Катя")
+    code = "ДП-Э1"
+    sale = dict(code=code, start="2026-12-07", end="2026-12-20", reference="Зимний экран",
+                kind="booked", request_key="katya-test-sale-01", **via)
+    form = katya.get("/placements", params={"code":code, **via}).text
+    blocked = katya.post("/placements/save", data=sale)
+    assert blocked.status_code == 409 and "07.12–20.12 не сверены" in blocked.text
+    assert reg.entries(code) == []
+    assert 'name="transfer" value="1"' in form
+    assert 'value="Зимний экран"' in blocked.text
+    sale["transfer"] = "1"
+    for _ in range(2):
+        receipt = katya.post("/placements/save", data=sale)
+        assert receipt.status_code == 200 and "Запись сохранена" in receipt.text
+    row, = reg.entries(code)
+    assert row["source"] == "paper"
+    assert row["actor"] == ("Гость" if guest else "Катя")
+    assert reg.free_slots(code, date(2026,12,7), date(2026,12,20), date(2026,11,29)) is None
+    calendar_page = katya.get("/placements", params={"code":code, "month":"2026-12"}).text
+    assert "С бумажного листка" in calendar_page.split("Записи за месяц", 1)[1]
+    report = admin.get("/placements?view=report&month=2026-12&download=csv")
+    exported, = csv.DictReader(io.StringIO(report.content.decode("utf-8-sig")), delimiter=";")
+    assert exported["Источник"] == "С бумажного листка"
+
+
+def test_sale_requires_every_future_day_and_respects_capacity_even_for_paper(setup):
+    admin, svc = setup
+    katya = login_editor(admin, "Катя")
+    reg = svc.placements
+    code = "ДП-Э1"
+    data = {**BOOK, "code":code, "kind":"booked"}
+    # В середине периода два дня выпали из свежей сверки.
+    reg.verify(code, "2026-12-01", "2026-12-31", "Катя", date(2026,11,15), 1)
+    reg.verify(code, "2026-12-01", "2026-12-11", "Катя", TODAY, 1)
+    reg.verify(code, "2026-12-14", "2026-12-31", "Катя", TODAY, 1)
+    assert katya.post("/placements/save", data=data).status_code == 409
+    assert reg.entries(code) == []
+    reg.verify(code, "2026-12-12", "2026-12-13", "Катя", TODAY, 1)
+    assert katya.post("/placements/save", data=data).status_code == 200
+    sale, = reg.entries(code)
+    assert sale["source"] == "registry" and sale["seller"] == "Катя"
+    other = {**data, "reference":"Вторая кампания", "transfer":"1"}
+    assert katya.post("/placements/save", data=other).status_code == 409
+    assert len(reg.entries(code)) == 1
+
+
+def test_hold_confirmation_rechecks_dates_and_paper_cannot_override_a_move(setup):
+    admin, svc = setup
+    reg = svc.placements
+    katya = login_editor(admin, "Катя")
+    reg.verify(BOOK["code"], DATES["start"], DATES["end"], "Катя", TODAY)
+    katya.post("/placements/save", data=BOOK).raise_for_status()
+    svc.local_now = lambda: datetime(2026, 12, 3, 12)
+    row, = reg.entries(BOOK["code"])
+    promotion = {**BOOK, "kind":"booked", "entry_id":row["id"], "revision":1}
+    assert katya.post("/placements/save", data=promotion).status_code == 409
+    assert reg.entries(BOOK["code"])[0]["kind"] == "hold"
+    assert katya.post("/placements/save", data={**promotion, "transfer":"1"}).status_code == 200
+    moved = {**promotion, "transfer":"1", "revision":2, "end":"2027-01-04"}
+    assert katya.post("/placements/save", data=moved).status_code == 409
+    sale, = reg.entries(BOOK["code"])
+    assert (sale["source"], sale["ends"], sale["revision"]) == ("paper", BOOK["end"], 2)
+
+
+def test_paper_history_and_period_crossing_today(setup):
+    _, svc = setup
+    reg = svc.placements
+    def book(start, end, **kwargs):
+        return reg.save("ДП-Ф1", start, end, "booked", "Ноябрь", "Катя", today=TODAY, **kwargs)
+    with pytest.raises(ValueError, match="прошедший период"):
+        book("2026-11-01", "2026-11-09")
+    book("2026-11-01", "2026-11-09", transfer=True)
+    reg.verify("ДП-Ф1", "2026-11-25", "2026-11-25", "Катя", TODAY)
+    with pytest.raises(ValueError, match="не сверены"):
+        book("2026-11-18", "2026-11-26")
+    reg.verify("ДП-Ф1", "2026-11-26", "2026-11-26", "Катя", TODAY)
+    book("2026-11-18", "2026-11-26")
+    assert [r["source"] for r in Placements(reg.path).entries("ДП-Ф1")] == ["paper", "registry"]
+
+
+def test_new_booking_selects_another_venue_and_checks_its_dates(setup):
+    admin, svc = setup
+    katya = login_editor(admin, "Катя")
+    page = katya.get("/placements", params={"view":"booking", "code":BOOK["code"]}).text
+    form = page.split('action="/placements/save">', 1)[1].split("</form>", 1)[0]
+    assert "Где бронируем" in form and '<optgroup label="ВЕЕР Молл">' in form
+    assert form.count('name="code"') == 1 and f'value="{BOOK["code"]}" selected' in form
+    code = "ВР-Э2"
+    svc.placements.verify(BOOK["code"], BOOK["start"], BOOK["end"], "Катя", TODAY)
+    data = {**BOOK, "code":code}
+    blocked = katya.post("/placements/save", data=data)
+    assert blocked.status_code == 409 and f'value="{code}" selected' in blocked.text
+    svc.placements.verify(code, BOOK["start"], BOOK["end"], "Катя", TODAY, 1)
+    saved = katya.post("/placements/save", data=data)
+    assert saved.status_code == 200 and "ВЕЕР Молл · экран в атриуме" in saved.text.split('class="reg-receipt"')[1].split("</section>")[0]
+    assert svc.placements.entries(BOOK["code"]) == []
+    booked, = svc.placements.entries(code)
+    edit = katya.get("/placements", params={"code":code, "edit":booked["id"]}).text
+    form = edit.split('action="/placements/save">', 1)[1].split("</form>", 1)[0]
+    assert 'type="hidden" name="code"' in form and "Где бронируем" not in form
