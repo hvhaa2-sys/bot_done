@@ -295,3 +295,42 @@ def test_static_placements_bring_static_price_rows(kb):
     assert hits and hits[0].chunk.kind == "price" and "статичн" in hits[0].chunk.title.lower()
     assert all("ВЕЕР" in kb.prices[int(h.chunk.id.split("-")[1])].placement
                for h in hits if h.chunk.kind == "price" and "статичн" in h.chunk.title.lower())
+
+
+# Сценарий «медиа-куб до «берём»» из живого теста 29.11 (вечер)
+@pytest.mark.parametrize(("text", "ready"), [
+    ("Пока не бронируйте", False), ("пока не бронируйте, я подумаю", False), ("Не бронируйте пока", False),
+    ("не надо бронировать", False), ("Пока не заказываем", False),
+    ("Берём!", True), ("бронируйте", True), ("давайте бронируйте", True), ("Давайте бронируйте, не тяните", True),
+])
+def test_negated_booking_is_not_readiness(text, ready):
+    from app.core.client_intent import is_ready_to_buy
+    assert is_ready_to_buy(text) is ready
+
+
+@pytest.mark.parametrize("phrase", ["Вы взяли размещение медиа-куба на декабрь.", "Отлично, вы берёте медиа-куб на декабрь.",
+                                    "Вы забронировали медиа-куб.", "Бронь ваша.", "Место за вами.",
+                                    "Закрепили за вами медиа-куб."])
+def test_bot_never_confirms_a_deal_itself(phrase):
+    from app.core.assistant import drop_order_talk
+    answer = "Медиа-куб в ВЕЕР Молл — 68 250 ₽ за месяц."
+    assert drop_order_talk(f"{answer} {phrase}", "Медиа-куб ВЕЕР: 68 250 ₽ за месяц.") == (answer, False)
+    assert drop_order_talk(phrase, "Медиа-куб ВЕЕР: 68 250 ₽ за месяц.")[1] is True
+
+
+@pytest.mark.parametrize("phrase", ["Если вы берёте на 3 месяца, цена 111 000 ₽ в месяц.", "Какой экран вы берёте?"])
+def test_conditional_or_question_is_not_a_deal(phrase):
+    from app.core.assistant import drop_order_talk
+    assert drop_order_talk(phrase, "Экран: 111 000 ₽ в месяц.") == (phrase, False)
+
+
+def test_take_it_after_cube_goes_to_manager_not_confirmed_by_bot(kb):
+    answer = json.dumps({"answer": "Отлично! Вы взяли размещение медиа-куба в ВЕЕР Молл на декабрь.", "confidence": 1,
+                         "needs_manager": False}, ensure_ascii=False)
+    history = [("Сколько стоит медиа-куб в ВЕЕР?", "Медиа-куб в ВЕЕР Молл — 68 250 ₽ за месяц (с НДС 5%, уже в цене).")]
+    state = Conversation()
+    for q, _ in history:
+        state.observe(kb, q)
+    result = asyncio.run(Assistant(kb, FakeLLM([answer]), today=lambda: date(2026, 11, 29)).answer(
+        "Берём!", history, conversation=state))
+    assert result.decision == "escalate" and result.reason == "order_talk"

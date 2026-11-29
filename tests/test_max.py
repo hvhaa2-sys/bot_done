@@ -1315,3 +1315,15 @@ def test_human_card_in_drafts_has_no_pause_line(env):
     press(bot, "menu:human")
     assert "Бот молчит" not in to(api, MANAGER_CHAT)[-1]["text"]
     assert not services.db.is_paused(CONN, CLIENT_CHAT)
+
+
+def test_regression_not_yet_booking_is_not_ready_notice(env):
+    # Живой тест 29.11: «Пока не бронируйте» в авторежиме слало менеджеру «Клиент готов к заказу»
+    services, bot, api = env
+    connect(bot)
+    services.db.set_mode('auto', connection_id=CONN)
+    feed(bot, message('Берём экран на месяц.'))
+    assert any('готов к заказу' in m['text'] for m in to(api, MANAGER_CHAT))
+    before = len(to(api, MANAGER_CHAT))
+    feed(bot, message('Пока не бронируйте, сколько стоит экран в атриуме?', user=777, chat=7770))
+    assert not any('готов к заказу' in m['text'] for m in to(api, MANAGER_CHAT)[before:])
