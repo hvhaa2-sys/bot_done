@@ -135,3 +135,10 @@ def test_registry_link_for_checked_period_and_booking_request(registry, monkeypa
     ]:
         assert query(question, answer) == dict(view=["client"], code=["ВМ-V3-А"], start=["2026-12-01"], end=["2026-12-14"])
     assert not query("Бронь на экран в ВЕЕР с 1 по 14 декабря?")
+
+
+def test_first_message_selects_entrance_screen_only_with_details(registry):
+    reply = ask(registry, "Экран у центрального входа в ВЕЕР свободен с 1 по 10 декабря?")
+    assert reply.reason == "placement_calendar" and "ВМ-V1-А" in reply.text
+    plain = ask(registry, "Экран в ВЕЕР свободен с 1 по 10 декабря?")
+    assert plain.reason == "calendar_place" and "ВМ-V1-А" in plain.text and "ВМ-V3-А" in plain.text

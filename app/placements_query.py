@@ -97,7 +97,8 @@ def fitting(text, places):
 
 def named_places(text, places):
     said = stems(text)
-    return [p for p in fitting(text, places) if stems(p["venue"]) and not stems(p["venue"]) - said]
+    options = [p for p in fitting(text, places) if stems(p["venue"]) and not stems(p["venue"]) - said]
+    return closest(options, text)
 
 
 def remembered(conversation, places):
@@ -123,7 +124,8 @@ def closest(options, text, conversation=None):
     said = set(stems(ASK.sub(" ", text)))
     if conversation is not None and conversation.format:
         said |= set(stems(conversation.format))
-    if len(said) < 2 or len(options) < 2:
+    venues = {p["venue"] for p in options}
+    if len(options) < 2 or len(venues) != 1 or len(said - set(stems(options[0]["venue"]))) < 2:
         return options
 
     def extra(place):
