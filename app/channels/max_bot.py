@@ -251,7 +251,7 @@ class MaxBot:
             manager = self.services.db.get_connection(dialog["connection_id"])
             if manager and self.test_active(manager):
                 text += "\nВы в тесте. Ответьте на карточку как обычно или отправьте /exit"
-            link = await manager_booking_url(self.services, dialog["question"])
+            link = await manager_booking_url(self.services, dialog["question"], dialog["answer"] or "")
             if link:
                 buttons = [*(buttons or []), [(BOOKING_LABEL, link)]]
         suffix = f"\n\n{kind} #{dialog_id}. {_MAX_CARD_HINT} — ответ уйдёт клиенту."

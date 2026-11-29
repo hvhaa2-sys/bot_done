@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 
 from urllib.parse import urlencode, urlsplit
 
@@ -25,9 +25,19 @@ PLACE_PROMPT = "Какое рекламное место проверить"
 ASK = re.compile(r"\b(?:свободен|свободна|свободно|свободны|занят|занята|занято|заняты|занятость|"
                  r"(?:еще\s+)?можно\s+(?:ли\s+)?взять|"
                  r"есть\s+(?:ли\s+)?(?:свободн\w*\s+)?мест[оа]\s+(?:для|под)\s+ролик\w*|"
+                 r"мест[оа]\s+(?:для|под)\s+ролик\w*[^.!?\n]{0,40}\bесть|"
                  r"сколько\s+(?:свободных\s+)?мест\s+(?:для|под)\s+ролик\w*)\b")
 FILLER = {"а", "здравствуйте", "добрый", "день", "подскажите", "пожалуйста", "ли", "в", "у", "нас", "вас",
-          "на", "место", "места", "код", "по", "датам", "даты", "тц", "трц"}
+          "на", "место", "места", "код", "по", "датам", "даты", "тц", "трц",
+          # «А сейчас?», «проверьте ещё раз», «ещё одно на эти же даты» (живые сценарии 29.11)
+          "сейчас", "теперь", "еще", "раз", "снова", "заново", "проверьте", "проверить", "проверь", "одно", "эти", "те", "же",
+          # Разговорные вставки: «ладно, у входа…», «ну а экран…», «хорошо, давайте…»
+          "ладно", "ну", "ок", "окей", "хорошо", "давайте", "тогда", "так", "вот", "скажите"}
+# Перепроверка прошлого ответа календаря: тот же объект и период
+RECHECK = re.compile(r"^\s*(?:а\s+)?(?:сейчас|теперь|ещ[её]\s+раз)\b|\bпровер\w*\s+(?:ещ[её]\s+раз|снова|заново)"
+                     r"|\bна\s+(?:эти|те)\s+же\s+даты", re.I)
+DAY_OF_MONTH = re.compile(r"\s*(?:до|по)?\s*(\d{1,2})(?:[-‑]?(?:е|ое|го))?\s*(?:числа)?[ ?!.]*", re.I)
+LEAD = re.compile(r"Для оформления размещения «(.+?)» с (\d{2}\.\d{2}\.\d{4}) по (\d{2}\.\d{2}\.\d{4})")
 PROMPT = "На какие даты проверить"
 BOTH_PROMPT = "Какое рекламное место и на какие даты проверить"
 MAX_LISTED = 6
@@ -43,6 +53,7 @@ def place_words(text: str):
     text = re.sub(r"\b(?:видеоэкран|телевизор|экран)[ае]?\b", "экран", text)
     text = re.sub(r"\bатриум[ае]?\b", "атриум", text)
     text = re.sub(r"\bсветов\w*\s+короб\w*", "лайтбокс", text)
+    text = re.sub(r"\bкороб\w*", "лайтбокс", text)
     text = re.sub(r"\bвеер(?:е|а)?(?:\s+молл[еа]?)?\b", "веер", text)
     text = re.sub(r"\bномер\s*(?=\d)", "", text)
     return Counter(w for w in re.findall(r"[\w-]+", text) if w not in FILLER)
@@ -100,6 +111,22 @@ def remembered(conversation, places):
     return [p for p in places if fits(p)]
 
 
+def closest(options, text, conversation=None):
+    """Из нескольких мест одного ТЦ — то, в названии которого меньше слов, которых клиент не называл.
+    «Экран у центрального входа» — экран, а не медиа-куб, который тоже стоит у центрального входа.
+    Только когда клиент назвал хотя бы два различающих слова: на «экран свободен?» показываем список."""
+    said = set(stems(ASK.sub(" ", text)))
+    if conversation is not None and conversation.format:
+        said |= set(stems(conversation.format))
+    if len(said) < 2 or len(options) < 2:
+        return options
+
+    def extra(place):
+        return len(set(stems(place["title"])) - said - set(stems(place["venue"])) - set(stems(place["code"])))
+    ranked = sorted(options, key=extra)
+    return [ranked[0]] if extra(ranked[0]) < extra(ranked[1]) else options
+
+
 def choose_place(options, window) -> Reply:
     listed = ""
     if 0 < len(options) <= MAX_LISTED:
@@ -118,7 +145,7 @@ BOOKING = re.compile(r"\b(?:забронируйте|забронировать|
 BOOKING_LABEL = "Открыть бронь в реестре"
 
 
-async def manager_booking_url(services, question):
+async def manager_booking_url(services, question, answer=""):
     base = os.environ.get("PLACEMENT_REGISTRY_URL", "")
     if not base or not services.calendar_reader or len(question) > 400:
         return ""
@@ -126,10 +153,20 @@ async def manager_booking_url(services, question):
     if target.scheme != "https" or not target.hostname or target.query or target.fragment or target.username:
         return ""
     text = question.casefold().replace("ё", "е")
-    if not (ASK.search(text) or BOOKING.search(text)):
+    lead = LEAD.search(answer or "")
+    if not (ASK.search(text) or BOOKING.search(text) or lead):
         return ""
     try:
         today = services.local_now().date()
+        if lead and not (ASK.search(text) or BOOKING.search(text)):
+            # «Берём!» после ответа календаря: место и даты уже названы в ответе бота
+            title, first_text, last_text = lead.groups()
+            place = next((p for p in await asyncio.to_thread(services.calendar_reader.places)
+                          if p["title"] == title), None)
+            first, last = (datetime.strptime(v, "%d.%m.%Y").date() for v in (first_text, last_text))
+            if place and today <= first <= last:
+                return base + "?" + urlencode(dict(view="client", code=place["code"], start=first, end=last))
+            return ""
         window = dates(text, today)
         if not window:
             return ""
@@ -155,6 +192,14 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
     edge_prompt = EDGE_PROMPT.fullmatch(previous)
     both_prompt = previous.startswith(BOTH_PROMPT + "?")
     known = PREVIOUS.match(previous) if "Сверено с календарём " in previous else None
+    # «На эти же даты» и «а сейчас?» могут ссылаться на ответ календаря пару реплик назад
+    recent = next((a for _, a in reversed(history[-3:]) if "Сверено с календарём " in a), "") if history else ""
+    recent_known = PREVIOUS.match(recent) if recent else None
+    try:
+        named_dates = dates(text, today)
+    except (ValueError, OverflowError):
+        named_dates = None
+    rechecking = bool(RECHECK.search(text) and recent_known) or bool(re.search(r"\bпровер\w*", text) and named_dates)
     if accepts_offer(text):
         if known and BOOKING_OFFER in previous:
             title, first, last = known.groups()
@@ -164,12 +209,29 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
                      "Для брони нужно его подтверждение.", 1, "lead")
     intent = ASK.search(text)
     simple_request = re.match(r"можно(?:\s+ли)?\s+", text.strip())
-    if len(text) > 400 or not (intent or simple_request or sales_prompt or period_prompt or edge_prompt or place_prompt or both_prompt or known):
+    if len(text) > 400 or not (intent or simple_request or sales_prompt or period_prompt or edge_prompt or place_prompt
+                               or both_prompt or known or rechecking):
         return None
     if assistant.kb.matched_stop_topic(question):
         return None
     try:
         window = dates(text, today)
+        recheck = RECHECK.search(text) if recent_known else None
+        if recheck and window is None:
+            known_first, known_last = (datetime.strptime(v, "%d.%m.%Y").date() for v in recent_known.groups()[1:])
+            window = Period(known_first, known_last, text)
+            known = known or recent_known
+        if edge_prompt and window is None and (edge_day := DAY_OF_MONTH.fullmatch(text)):
+            # «до 20-го» после «До какого числа проверить … с 05.12.2026?» — месяц берём из даты начала
+            bound = datetime.strptime(edge_prompt[3], "%d.%m.%Y").date()
+            number = int(edge_day[1])
+            month, year = (bound.month, bound.year) if number >= bound.day else (
+                (bound.month % 12) + 1, bound.year + (bound.month == 12))
+            point = date(year, month, number)
+            window = Period(bound, point, "") if edge_prompt[1] == "До какого" else Period(point, bound, "")
+        if window and re.search(r"\bпровер\w*", text):
+            recheck = recheck or re.search(r"\bпровер\w*", text)
+        intent = intent or recheck
         day = DAY_ONLY.fullmatch(text.strip())
         if simple_request and not intent and window:
             without_intro = re.sub(r"^\s*можно(?:\s+ли)?\s+", "", window[2], count=1)
@@ -220,13 +282,22 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             if conversation and conversation.venue and not conversation.multiple_venues:
                 screens = [p for p in screens if not stems(p["venue"]) - stems(conversation.venue)]
             return choose_place(screens, window)
+        if not place and asked and not screen_ref and not only_dates:
+            # «Медиа-куб в ВЕЕР свободен?» — ТЦ назван, подходит одно место: оно и есть
+            named = [p for p in fitting(remaining, places) if stems(p["venue"]) and not stems(p["venue"]) - stems(remaining)]
+            if len(named) == 1:
+                place = named[0]
         if (not place and asked and not screen_ref and not only_dates and conversation and conversation.venue
-                and not conversation.multiple_venues and not conversation.placements):
-            # «А экран на фуд-корте?» — новое место, но всё ещё в выбранном ТЦ.
+                and not conversation.multiple_venues):
+            # «А экран на фуд-корте?» — новое место, но всё ещё в выбранном ТЦ. Сравнение двух размещений
+            # в одном ТЦ («а ещё одно место для ролика…») ТЦ не меняет.
             listed = fitting(remaining, places)
-            local = [p for p in listed if not stems(p["venue"]) - stems(conversation.venue)]
+            local = closest([p for p in listed if not stems(p["venue"]) - stems(conversation.venue)], remaining, conversation)
             if len(local) == 1:
                 place = local[0]
+            elif 1 < len(local) <= MAX_LISTED:
+                # «Экран у центрального входа» в ВЕЕР — и экран, и медиа-куб: показываем оба, а не зовём менеджера
+                return choose_place(local, window)
         if day and known:
             first_day, end_day = (datetime.strptime(v, "%d.%m.%Y").date() for v in known.groups()[1:])
             if (first_day.year, first_day.month) == (end_day.year, end_day.month):

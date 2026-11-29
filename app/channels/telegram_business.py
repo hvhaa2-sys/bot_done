@@ -426,13 +426,15 @@ async def _answer_client(bot: Bot, services: Services, connection_id: str, chat_
                else "клиенту «Уточню и вернусь», вопрос — менеджеру" if out.to_client
                else "черновик менеджеру" if out.with_buttons
                else "вопрос — менеджеру" if out.to_manager else "отвечать не нужно — молчит")
-    if out.dialog_id and services.db.get_dialog(out.dialog_id)["reason"] == "business_operation":
+    dialog = services.db.get_dialog(out.dialog_id) if out.dialog_id else None
+    if dialog and dialog["reason"] == "business_operation":
         out.to_client = None
         if out.to_manager:
             out.to_manager = out.to_manager.replace(HOLDING_SENT, "")
     services.event(outcome)
 
-    url = await manager_booking_url(services, text) if out.dialog_id else ""
+    # Ответ бота, а не отправленный текст: у черновика на «Берём!» место и даты есть только в нём
+    url = await manager_booking_url(services, text, dialog["answer"] or "") if dialog else ""
     link_row = [InlineKeyboardButton(text=BOOKING_LABEL, url=url)] if url else []
     link_markup = InlineKeyboardMarkup(inline_keyboard=[link_row]) if link_row else None
     sent = False

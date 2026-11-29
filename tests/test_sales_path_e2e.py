@@ -1,0 +1,119 @@
+"""Пробелы календаря, найденные прогоном «от А до Я» 29.11: живые фразы клиентов на местах из каталога пилота."""
+import asyncio
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+
+from app.placements import Placements
+from app.placements_query import BOOKING_OFFER, calendar_reply, manager_booking_url
+
+NOW = datetime(2026, 11, 29, 21)
+CATALOG = [
+    ("ВМ-V3-А", "ВЕЕР Молл · экран · Медиа-куб, 1 уровень, центральный вход, у лифтов · ВМ-V3-А", "ВЕЕР Молл", "screen"),
+    ("ВМ-V1-А", "ВЕЕР Молл · экран · Центральный вход · ВМ-V1-А", "ВЕЕР Молл", "screen"),
+    ("ВР-Э2", "ВЕЕР Молл · экран в атриуме", "ВЕЕР Молл", "screen"),
+    ("ВР-Э5", "ВЕЕР Молл · экран на фуд-корте", "ВЕЕР Молл", "screen"),
+    ("ГЛ-01-А", "Глобус · медиакуб у эскалаторов · ГЛ-01-А", "Глобус", "screen"),
+    ("ДП-СКБ1-А", "ДЕПО · Световой короб над банкоматами №1 · ДП-СКБ1-А", "ДЕПО", "static"),
+    ("ДП-СКБ2-А", "ДЕПО · Световой короб над банкоматами №2 · ДП-СКБ2-А", "ДЕПО", "static"),
+]
+
+
+@pytest.fixture
+def registry(tmp_path):
+    reg = Placements(tmp_path / "reg.db")
+    for code, title, venue, medium in CATALOG:
+        reg.add(code, title, venue, medium)
+    for code in ("ВМ-V3-А", "ВМ-V1-А", "ВР-Э2", "ВР-Э5"):
+        reg.verify(code, "2026-12-01", "2026-12-31", "Катя", NOW.date(), capacity=2)
+    reg.verify("ДП-СКБ1-А", "2026-12-01", "2026-12-31", "Катя", NOW.date())
+    return reg
+
+
+BOT = SimpleNamespace(kb=SimpleNamespace(matched_stop_topic=lambda q: None), holding_message="Уточню")
+
+
+def memory(venue="ВЕЕР Молл, Екатеринбург", fmt="", place=""):
+    return SimpleNamespace(venue=venue, format=fmt, place=place, multiple_venues=False, placements=(), last_answer_hidden=False)
+
+
+def ask(registry, question, history=(), conversation=None):
+    return calendar_reply(registry, question, list(history), NOW, BOT, conversation)
+
+
+def test_named_mall_and_unique_format_is_the_place(registry):
+    edge = ask(registry, "Медиа-куб в ВЕЕР свободен с 30 ноября?")
+    assert edge.reason == "missing_period_end" and "ВМ-V3-А" in edge.text
+    # 30 ноября не сверено — вопрос уходит менеджеру, а не модели
+    assert ask(registry, "До 29 декабря включительно.", [("…", edge.text)]).reason == "calendar_unverified"
+
+
+def test_recheck_phrases_repeat_last_calendar_answer(registry):
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен с 1 по 14 декабря?")
+    assert first.reason == "placement_calendar" and BOOKING_OFFER in first.text
+    for phrase in ("А сейчас?", "А теперь?", "Проверьте ещё раз, пожалуйста"):
+        again = ask(registry, phrase, [("…", first.text)])
+        assert again.reason == "placement_calendar" and "01.12.2026 — 14.12.2026" in again.text, phrase
+    lead = ask(registry, "Берём!", [("…", first.text)])
+    assert lead.reason == "lead"
+    later = ask(registry, "А ещё одно место для ролика на эти же даты есть?", [("…", first.text), ("Берём!", lead.text)])
+    assert later.reason == "placement_calendar" and "01.12.2026 — 14.12.2026" in later.text
+
+
+def test_check_request_with_dates_uses_chosen_mall(registry):
+    reply = ask(registry, "Проверьте ещё раз: медиа-куб с 1 по 14 декабря.", conversation=memory(fmt="медиа-куб"))
+    assert reply.reason == "placement_calendar" and "Медиа-куб" in reply.text
+
+
+def test_box_without_light_word_is_light_box(registry):
+    reply = ask(registry, "Короб над банкоматами №1 в ДЕПО свободен с 10 по 15 декабря?")
+    assert reply.reason == "placement_calendar" and "банкоматами №1" in reply.text
+
+
+def test_entrance_screen_is_not_media_cube_at_entrance(registry):
+    reply = ask(registry, "ладно, у входа с 5 декабря свободно?", conversation=memory(fmt="экран"))
+    assert reply.reason == "missing_period_end" and "ВМ-V1-А" in reply.text and "Медиа-куб" not in reply.text
+    upto = ask(registry, "до 20-го", [("…", reply.text)], conversation=memory(fmt="экран"))
+    assert upto.reason == "placement_calendar" and "05.12.2026 — 20.12.2026" in upto.text
+
+
+def test_bare_screen_question_lists_options_instead_of_guessing(registry):
+    reply = ask(registry, "экран свободен с 1 по 7 декабря?", conversation=memory())
+    assert reply.reason == "calendar_place" and "ВР-Э2" in reply.text and "ВР-Э5" in reply.text
+
+
+def test_take_it_notice_gets_booking_link_from_bot_answer(registry, monkeypatch):
+    monkeypatch.setenv("PLACEMENT_REGISTRY_URL", "https://registry.test/placements")
+    services = SimpleNamespace(calendar_reader=registry, local_now=lambda: NOW)
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен с 1 по 14 декабря?")
+    lead = ask(registry, "Берём!", [("…", first.text)])
+    url = asyncio.run(manager_booking_url(services, "Берём!", lead.text))
+    assert "code=%D0%92%D0%9C-V3-%D0%90" in url and "start=2026-12-01" in url and "end=2026-12-14" in url
+    assert asyncio.run(manager_booking_url(services, "Берём!", "Спасибо! Менеджер свяжется.")) == ""
+
+
+@pytest.mark.parametrize("mode", ["draft", "auto"])
+def test_take_it_in_telegram_gives_manager_booking_button(tmp_path, monkeypatch, mode):
+    from urllib.parse import parse_qs, urlsplit
+
+    from tests import test_telegram as tg
+    from tests.test_max_personal_test import CODE, QUESTION, calendar
+
+    svc, dp, telegram, rec = tg.env.__wrapped__(tmp_path)
+    tg.connect(dp, telegram)
+    calendar(svc, tmp_path, monkeypatch)
+    svc.db.set_mode(mode, connection_id=tg.CONN)
+    tg.feed(dp, telegram, tg.client_message(QUESTION))
+    if mode == "draft":
+        first = svc.db.recent_dialogs(1)[0]["id"]
+        tg.feed(dp, telegram, {"callback_query": {"id": "cb", "chat_instance": "x", "data": f"send:{first}",
+                                                  "from": {"id": tg.OWNER, "is_bot": False, "first_name": "Катя"}}})
+    tg.feed(dp, telegram, tg.client_message("Берём!"))
+    lead = svc.db.recent_dialogs(1)[0]
+    assert lead["reason"] == "lead" and "17.12.2026 по 19.12.2026" in lead["answer"]
+    to_manager = [m for m in rec.sent if m["chat_id"] == tg.OWNER and m.get("reply_markup")]
+    urls = [b.url for line in to_manager[-1]["reply_markup"].inline_keyboard for b in line if b.url]
+    assert len(urls) == 1
+    assert parse_qs(urlsplit(urls[0]).query) == dict(view=["client"], code=[CODE], start=["2026-12-17"], end=["2026-12-19"])
+    assert "https://" not in repr([m for m in rec.sent if m.get("business_connection_id")])
