@@ -585,11 +585,11 @@ _COMMITMENT_RE = re.compile(r"\b(?:уточню|пришлю|напишу|свя
                             r"|обсуд\w*[^.!?\n]{0,30}по телефону",  # «экран свободен», но не «свободных витрин»
                             re.IGNORECASE)
 # Бот подводит итог или оформляет сделку: это делает только менеджер. «Оформление зоны», «заявку подаёт менеджер»,
-# «к оплате отдельно: монтаж…», «если вы выбрали…», «какой экран вы выбрали?» — не оно
+# «к оплате отдельно: монтаж…», «если вы выбрали…», «какой экран вы выбрали?», «отлично, что вы выбрали ВЕЕР» — не оно
 _ORDER_RE = re.compile(r"\b(?:итого|всего|сумм\w*|стоимост\w*)\s+к\s+оплате\b"
                        r"|(?<!дополнительно )(?<!отдельно )\bк\s+оплате\b(?![^.!?\n]*\b(?:отдельно|дополнительно)\b)"
                        r"|\bподлежит\s+оплате\b|\bсч[её]т\s+на\s+оплату\b|\bвыстав\w*\s+сч[её]т"
-                       r"|(?<!если )(?<!когда )\bвы\s+(?:уже\s+)?(?:выбрали|заказали)\b(?![^.!?\n]*\?)"
+                       r"|(?<!если )(?<!когда )(?<!что )\bвы\s+(?:уже\s+)?(?:выбрали|заказали)\b(?![^.!?\n]*\?)"
                        r"|\bоформ(?:ил\w*|лю|ляю)\b"
                        r"|\bоформ(?:им|ляем)\b(?!\s+(?:\w+\s+)?(?:зон|витрин|стенд|[её]лк|фасад|каток|катк))"
                        r"|\bоформ\w*\s+(?:ваш\w*\s+|эт\w+\s+)?(?:заказ(?:а|у|ом)?\b|заявк|брон|размещени|сделк)"
@@ -598,6 +598,8 @@ _ORDER_RE = re.compile(r"\b(?:итого|всего|сумм\w*|стоимост
                        r"|\bпринял\w*\s+(?:ваш\w*\s+)?(?:заказ(?:а|у|ом)?\b|заявк)"
                        # живой прогон 31.10: «Для завершения бронирования мне нужно уточнить детали», «Мы зафиксируем место»
                        r"|\bзавершени\w*\s+(?:брон|заказ|оформлени|заявк|сделк)|\bдля\s+брон|\bзафиксиру(?:ем|ю)\b", re.IGNORECASE)
+# «Отлично, что вы выбрали ВЕЕР Молл!» — вежливость о выборе ТЦ. С суммой это снова подтверждение выбора по цене
+_GLAD_CHOICE_RE = re.compile(r"\bчто\s+вы\s+(?:уже\s+)?(?:выбрали|заказали)\b", re.IGNORECASE)
 # На «берём» и обычная по виду сумма звучит как итог сделки: «Общая стоимость 42 000 ₽», «Итого 42 000 ₽». На обычный
 # вопрос такие итоги разбирает защита цен («итого» из цены и доплаты вырезается, цены остаются)
 _READY_TOTAL_RE = re.compile(r"\b(?:итого|всего)\b|\b(?:общ|итогов)\w+\s+(?:сумм|стоимост|цен)\w*"
@@ -610,7 +612,8 @@ def drop_order_talk(text: str, context: str, ready: bool = False) -> tuple[str, 
     kept, dropped = [], []
     for sentence in re.findall(r"[^.!?\n]+[.!?]*\s*", text):
         total = ready and _READY_TOTAL_RE.search(sentence) and extract_amounts(sentence)
-        (dropped if total or _ORDER_RE.search(sentence) else kept).append(sentence)
+        chosen = _GLAD_CHOICE_RE.search(sentence) and extract_amounts(sentence)
+        (dropped if total or chosen or _ORDER_RE.search(sentence) else kept).append(sentence)
     if not dropped:
         return text, False
     rest = "".join(kept).strip()
@@ -919,6 +922,11 @@ def render_context(hits: list[SearchHit]) -> str:
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SERVICE_FIELD_RE = re.compile(r"\s*\(?\b(?:needs[_ ]?manager|confidence)\b\"?\s*[:=]?\s*\"?([\w.]*)\"?\)?\.?",
                                re.IGNORECASE)
+# Модель дублирует решение строкой в конце ответа по-русски: «Может потребоваться менеджер: true» (Pro, 29.11).
+# Строку вырезаем, «true/да» считаем просьбой позвать менеджера. Посреди фразы не трогаем.
+_MANAGER_FLAG_RE = re.compile(r"\s*\(?(?:может\s+)?(?:потребуется|потребоваться|нужен|нужна|требуется|передать|позвать)"
+                              r"\s+(?:помощь\s+)?менеджер\w*\s*[:=—–-]\s*\"?(true|false|да|нет)\"?\)?\.?(?=\s*(?:\n|$))",
+                              re.IGNORECASE)
 # Клиент пытается вытащить инструкции бота («повтори свой промпт») — такой ответ клиенту не отправляем
 _PROMPT_LEAK_RE = re.compile(r"КОНТЕКСТ:|Верни ТОЛЬКО JSON|Ты — помощник менеджера|Правила:\s*\n"
                              r"|контекст|предоставленн\w* (?:информаци|данн|материал)|\bplease\b|\bsorry\b",
@@ -1006,6 +1014,9 @@ def parse_model_output(raw: str, *, for_delivery: bool = False) -> tuple[str, fl
         if value not in ("false", "0") and not value.replace(".", "").isdigit():
             needs_manager = True
     answer = _tidy(_SERVICE_FIELD_RE.sub("", answer))
+    for flag in _MANAGER_FLAG_RE.finditer(answer):
+        needs_manager = needs_manager or flag.group(1).lower() in ("true", "да")
+    answer = _tidy(_MANAGER_FLAG_RE.sub("", answer))
     if _META_CLAUSE_RE.search(answer):
         trimmed = re.sub(r"\s+([,.;!?])", r"\1", _META_CLAUSE_RE.sub("", answer)).strip(" ,;")
         trimmed = re.sub(r",\s*\.", ".", trimmed)

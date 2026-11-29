@@ -141,3 +141,45 @@ def test_service_decision_inside_an_answer_requires_review():
     text = json.dumps({"answer": 'Макет нужен в PDF. needs_manager": true', "needs_manager": False})
     answer, _, needs = parse_model_output(text, for_delivery=True)
     assert needs and answer == "Макет нужен в PDF."
+
+
+# Повторные промахи Pro после выкладки pilot-fixes-b0e76cb (29.11, вечер)
+_OZON = "Мы продаём на Озоне, у нас другие условия?"
+_OZON_TRUE = ('{"answer": "Да, для маркетплейсов, таких как Озон, размещение промо-зон в ВЕЕР Молл обходится в 2 раза '
+              'дороже. Стандартные условия можете уточнить в прайсе, а для точного расчёта вашего предложения прошу '
+              'сообщить интересующий формат и место.\\n\\nМожет потребоваться менеджер: true", "confidence": 1, '
+              '"needs_manager": true}')
+
+
+@pytest.mark.parametrize("tail, needs", [("Может потребоваться менеджер: true", True),
+                                         ("Может потребоваться менеджер: да", True),
+                                         ("Нужен менеджер: нет", False), ("Требуется менеджер — false.", False)])
+def test_manager_flag_line_is_cut_and_counts_as_decision(tail, needs):
+    raw = json.dumps({"answer": "Промо-зона в ВЕЕР Молл для маркетплейсов дороже в 2 раза.\n\n" + tail,
+                      "confidence": 1, "needs_manager": False}, ensure_ascii=False)
+    answer, _, decided = parse_model_output(raw, for_delivery=True)
+    assert decided is needs and "менеджер" not in answer.lower() and "true" not in answer.lower()
+    assert answer == "Промо-зона в ВЕЕР Молл для маркетплейсов дороже в 2 раза."
+
+
+def test_manager_word_inside_a_sentence_is_kept():
+    text = "Нужен менеджер — да, он подготовит договор и счёт."
+    raw = json.dumps({"answer": text, "confidence": 1, "needs_manager": False}, ensure_ascii=False)
+    assert parse_model_output(raw, for_delivery=True)[0] == text
+
+
+def test_ozon_draft_goes_to_manager_without_service_word(kb):
+    model = FakeLLM([_OZON_TRUE])
+    result = asyncio.run(Assistant(kb, model, today=lambda: date(2026, 11, 29)).answer(_OZON))
+    assert result.decision == "escalate" and not result.reason.startswith("foreign_words")
+    assert "true" not in result.text and "Может потребоваться" not in result.text
+
+
+def test_glad_you_chose_the_mall_is_not_an_order():
+    from app.core.assistant import drop_order_talk
+    text = ("Отлично, что вы выбрали ВЕЕР Молл! Для лучшего понимания ваших потребностей, уточните, пожалуйста, "
+            "какой формат рекламы вас интересует, предполагаемый бюджет и сроки размещения?")
+    assert drop_order_talk(text, "Цифровой экран, ВЕЕР Молл — фуд-корт: 42 000 ₽ за месяц.") == (text, False)
+    assert drop_order_talk("Отлично! Вы выбрали экран.", "Экран 42 000 ₽.") == ("Отлично! Вы выбрали экран.", True)
+    assert drop_order_talk("Отлично, что вы выбрали экран за 42 000 ₽. Итого к оплате 42 000 ₽.",
+                           "Экран 42 000 ₽.")[1] is True
