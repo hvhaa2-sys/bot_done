@@ -107,11 +107,15 @@ def test_ordinal_resolves_against_current_price_rows(kb, q, prior, needle):
     assert reply.is_answer and needle.lower() in reply.text.lower()
 
 
-@pytest.mark.parametrize("q", ["кино в нижнем тагиле реклама сколько",
-                               "Что лучше для кофейни: экран на фуд-корте или медиа-куб в веере?"])
-def test_season_retry_uses_base_price(kb, q):
-    _, model = replay(kb, q)
+def test_season_retry_uses_base_price(kb):
+    _, model = replay(kb, "кино в нижнем тагиле реклама сколько")
     assert "сезонную цену" in model.calls[-1][-1]["content"]
+
+
+def test_coffee_shop_base_price_of_media_cube_is_delivered(kb):
+    # 68 250 ₽ — обычная цена медиа-куба ВЕЕР, а не сезонная цена куба «Глобуса» (52 500 × 1,3)
+    reply, model = replay(kb, "Что лучше для кофейни: экран на фуд-корте или медиа-куб в веере?")
+    assert reply.is_answer and "68 250 ₽" in reply.text and "42 000 ₽" in reply.text and len(model.calls) == 1
 
 
 @pytest.mark.parametrize(("prefix", "previous", "allowed"), [
@@ -183,3 +187,111 @@ def test_glad_you_chose_the_mall_is_not_an_order():
     assert drop_order_talk("Отлично! Вы выбрали экран.", "Экран 42 000 ₽.") == ("Отлично! Вы выбрали экран.", True)
     assert drop_order_talk("Отлично, что вы выбрали экран за 42 000 ₽. Итого к оплате 42 000 ₽.",
                            "Экран 42 000 ₽.")[1] is True
+
+
+def test_cube_offer_leads_to_calendar_and_booking(kb, tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.core.client_intent import is_ready_to_buy
+    from app.core.real_flow import BusinessAssistant
+    from app.placements import Placements
+    from app.placements_query import SALES_DATES
+    from app.services import Services
+
+    question = "давайте цифровой медиа куб расскажите про него подробнее"
+    raw = json.dumps({"answer": "Цифровой медиа-куб в ВЕЕР Молле расположен на 1 уровне у центрального входа. "
+                      "Он имеет 4 грани с общим разрешением 3072×1600 px и демонстрирует ролики длительностью до 10 секунд, "
+                      "144 показа в день. Стоимость размещения — 68 250 ₽ в месяц, в ноябре–декабре — 81 900 ₽ в месяц.",
+                      "confidence": 1, "needs_manager": False}, ensure_ascii=False)
+    model = FakeLLM([raw])
+    calendar = Placements(tmp_path / "calendar.db")
+    calendar.seed()
+    calendar.add("ВР-Э3", "медиа-куб V3", "ВЕЕР Молл", "screen")
+    services = SimpleNamespace(calendar_reader=calendar, assistant=BusinessAssistant(kb, model),
+                               llm_limit_reached=lambda: False, db=Mock(), local_now=lambda: datetime(2026, 11, 29))
+    history = [("Какие форматы есть в ВЕЕР Молле?", "Есть экраны и медиа-куб.")]
+    context = Conversation()
+    context.observe(kb, history[0][0])
+
+    def ask(text):
+        return asyncio.run(Services.answer(services, text, history, conversation=context))
+
+    reply = ask(question)
+    assert reply.is_answer and "3072×640" in reply.text and "3072×1600" not in reply.text
+    assert reply.text.endswith(SALES_DATES)
+    history.append((question, reply.text))
+    period = "с 30 ноября по 29 декабря"
+    pending = ask(period)
+    assert pending.reason == "calendar_unverified" and "берём" not in pending.text
+    calendar.verify("ВР-Э3", "2026-11-30", "2026-12-29", "Тест", date(2026, 11, 29), capacity=2)
+    offer = ask(period)
+    assert offer.is_answer and "медиа-куб" in offer.text and "на весь период: 2" in offer.text
+    assert "«берём»" in offer.text and is_ready_to_buy("берём")
+    history.append((period, offer.text))
+    lead = ask("Берём!")
+    assert lead.reason == "lead" and "медиа-куб" in lead.text and "29.12.2026" in lead.text
+    assert calendar.entries("ВР-Э3") == []
+    assert len(model.calls) == 1
+
+
+def test_no_resolution_repair_from_another_venue(kb):
+    from app.core.answer_grounding import correct_mixed_dimensions
+    from app.core.knowledge import SearchHit
+
+    sources = [SearchHit(c, 1) for c in kb.chunks if "3072×640" in c.text]
+    answer = "Медиа-куб в Глобусе с общим разрешением 3072×1600 px."
+    assert correct_mixed_dimensions(kb, answer, "Медиа-куб в Глобусе", sources) == answer
+
+
+# Ещё три промаха Pro (29.11, поздний вечер): кофейня, тейбл-тенты, статичные размещения
+def _veer_hits(kb, prices):
+    from app.core.knowledge import SearchHit
+    chunks = {c.id: c for c in kb.chunks}
+    return [SearchHit(chunks[f"price-{i}"], 1.0) for i, row in enumerate(kb.prices)
+            if "ВЕЕР" in row.placement and row.price_rub in prices]
+
+
+def test_new_format_does_not_inherit_place_of_previous_price(kb):
+    from app.core.answer_grounding import check_price_periods
+    hits = _veer_hits(kb, {31500, 42000, 68250})
+    q = "Что лучше для кофейни: экран на фуд-корте или медиа-куб в веере?"
+    ok = "Подойдет экран на фуд-корте за 42 000 ₽ в месяц или медиа-куб за 68 250 ₽ в месяц."
+    assert check_price_periods(kb, ok, hits, q)[1] == []
+    for wrong in ("Подойдет экран на фуд-корте за 42 000 ₽ в месяц или экран за 31 500 ₽ в месяц.",
+                  "Подойдет экран на фуд-корте за 31 500 ₽ в месяц или медиа-куб за 68 250 ₽ в месяц.",
+                  "Медиа-куб на фуд-корте стоит 68 250 ₽ в месяц."):
+        assert check_price_periods(kb, wrong, hits, q)[1], wrong
+
+
+_TABLE_TENTS = ('{"answer": "Тейбл-тенты на фуд-корте Бутово Молл размещаются на 90 столиках, формат А5, одна сторона. '
+                'Обойдется это в 36 000 ₽. Стоимость включает НДС. Срок размещения не ограничен. Предусмотрены установки '
+                'на 3 этаже фуд-корта.\\n\\nВас интересует еще какой-то формат рекламы?", "confidence": 1, '
+                '"needs_manager": false}')
+
+
+def test_unlimited_term_is_not_invented(kb):
+    model = FakeLLM([_TABLE_TENTS])
+    result = asyncio.run(Assistant(kb, model, today=lambda: date(2026, 11, 29)).answer(
+        "тейбл-тенты на фудкорте бутово", [], conversation=Conversation()))
+    assert result.decision == "answer" and "36 000 ₽" in result.text
+    assert "не ограничен" not in result.text and "срок в прайсе не указан" in result.text
+
+
+def test_unlimited_term_from_sources_is_kept():
+    from app.core.assistant import drop_unlimited_term
+    text = "Ролик на радио — 18 000 ₽. Срок размещения не ограничен."
+    assert drop_unlimited_term(text, "Радио: 18 000 ₽ в месяц.") == "Ролик на радио — 18 000 ₽."
+    assert drop_unlimited_term(text, "Радио: 18 000 ₽, срок размещения не ограничен.") == text
+
+
+def test_static_placements_bring_static_price_rows(kb):
+    state = Conversation()
+    state.observe(kb, "Давайте веер Молл рассмотрим")
+    question = "А статичные размещения есть?"
+    state.observe(kb, question)
+    hits = kb.retrieve(state.query(question), 8, 0)
+    assert hits and hits[0].chunk.kind == "price" and "статичн" in hits[0].chunk.title.lower()
+    assert all("ВЕЕР" in kb.prices[int(h.chunk.id.split("-")[1])].placement
+               for h in hits if h.chunk.kind == "price" and "статичн" in h.chunk.title.lower())
