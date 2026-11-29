@@ -18,8 +18,14 @@ class Period(NamedTuple):
         return "missing_period_end" if self.last is None else ""
 
 
-MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
-MONTH = "(?:" + "|".join(MONTHS) + ")"
+MONTH_NAMES = (
+    ("января", "янв"), ("февраля", "февр", "фев"), ("марта", "мар"), ("апреля", "апр"),
+    ("мая", "май"), ("июня", "июн"), ("июля", "июл"), ("августа", "авг"), ("сентября", "сент", "сен"),
+    ("октября", "окт"), ("ноября", "нояб", "ноя"), ("декабря", "дек"),
+)
+MONTH_NUMBERS = {name: number for number, names in enumerate(MONTH_NAMES, 1) for name in names}
+MONTH = "(?:" + "|".join(names[0] for names in MONTH_NAMES) + "|(?:" + "|".join(
+    short for _, *short_names in MONTH_NAMES for short in short_names) + r")\.?)"
 DAY = rf"(\d{{1,2}})(?:\.(\d{{1,2}})(?:\.(\d{{4}}))?|\s+({MONTH})(?:\s+(\d{{4}}))?)"
 RANGE = re.compile(rf"(?<![\w.])(?:(?:с|со|от|на)\s+)?(\d{{1,2}})(?:\.(\d{{1,2}})(?:\.(\d{{4}}))?|"
                    rf"\s+({MONTH})(?:\s+(\d{{4}}))?)?\s*(?:по|до|[–—-])\s*{DAY}(?!\w|\.\d)")
@@ -29,7 +35,7 @@ DURATION = re.compile(r"\bна\s+(?:(\d+|две|одну)\s+)?(день|дней
 
 def _parts(fields):
     day, numeric_month, numeric_year, month, year = fields
-    month_number = MONTHS.index(month) + 1 if month else int(numeric_month or 0)
+    month_number = MONTH_NUMBERS[month.rstrip(".")] if month else int(numeric_month or 0)
     return int(day), month_number, int(numeric_year or year or 0)
 
 

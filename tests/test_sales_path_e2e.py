@@ -142,3 +142,21 @@ def test_first_message_selects_entrance_screen_only_with_details(registry):
     assert reply.reason == "placement_calendar" and "ВМ-V1-А" in reply.text
     plain = ask(registry, "Экран в ВЕЕР свободен с 1 по 10 декабря?")
     assert plain.reason == "calendar_place" and "ВМ-V1-А" in plain.text and "ВМ-V3-А" in plain.text
+
+
+@pytest.mark.parametrize(("month", "number"), [
+    ("янв", 1), ("фев", 2), ("февр.", 2), ("мар.", 3), ("апр", 4), ("май", 5), ("июн", 6), ("июл", 7),
+    ("авг.", 8), ("сен", 9), ("сент.", 9), ("окт", 10), ("ноя", 11), ("нояб.", 11), ("дек", 12),
+])
+def test_short_calendar_months(month, number):
+    from app.core.calendar_period import dates
+
+    period = dates(f"с 5 по 15 {month} 2027", NOW.date())
+    assert (period.first.isoformat(), period.last.isoformat()) == (f"2027-{number:02}-05", f"2027-{number:02}-15")
+    assert not period.rest.strip()
+
+
+def test_short_december_in_followup(registry):
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен 01.12–14.12?")
+    later = ask(registry, "а с 15 по 31 дек?", [("…", first.text)])
+    assert later.reason == "placement_calendar" and "15.12.2026 — 31.12.2026" in later.text
