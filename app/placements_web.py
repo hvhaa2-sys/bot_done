@@ -97,11 +97,18 @@ def options(items, selected):
                    for value, label in items)
 
 
-def booking_receipt(entry, code):
+def csv_download(rows, filename, venue=""):
+    localized = quote(f"{filename}{' — ' + venue[:80] if venue else ''}.csv", safe="")
+    return Response(placements_report.csv_bytes(rows), media_type="text/csv; charset=utf-8",
+                    headers={"Cache-Control": "private, no-store", "Content-Disposition":
+                             f"""attachment; filename="{filename}.csv"; filename*=UTF-8''{localized}"""})
+
+
+def booking_receipt(entry, place):
     a, b = (date.fromisoformat(entry[k]) for k in ("starts", "ends"))
     source = " · С бумажного листка" if entry["source"] == "paper" else ""
     return (f'<section class="reg-receipt" role="status"><strong>Запись сохранена</strong>'
-            f'<p>{e(entry["reference"])} · {e(code)} · {a:%d.%m.%Y} — {b:%d.%m.%Y}</p>'
+            f'<p>{e(place["title"])}</p><p>{e(entry["reference"])} · {e(place["code"])} · {a:%d.%m.%Y} — {b:%d.%m.%Y}</p>'
             f'{STATES[entry["kind"]]}{source}</section>')
 
 
@@ -135,8 +142,49 @@ def review_edits(entry, draft, initial, reporting):
     return values, note
 
 
-def booking_form(code, search, values, *, reporting, edit=0, checked=False, quick=False, initial=None, reviewing=False,
+def booking_location(places, code):
+    by_venue = {}
+    for place in places:
+        by_venue.setdefault(place["venue"] or "Без ТЦ", []).append((place["code"], place["title"]))
+    groups = "".join(f'<optgroup label="{e(venue)}">{options(items, code)}</optgroup>'
+                     for venue, items in by_venue.items())
+    return (f'<fieldset class="booking-location"><legend>Где бронируем</legend><div>'
+            '<label hidden>Торговый центр<select data-booking-venue></select></label>'
+            f'<label>Баннер или экран<select name="code" required>{groups}</select></label></div></fieldset>'
+            + """<script>(() => {
+              const field = document.currentScript.previousElementSibling;
+              const venue = field.querySelector('[data-booking-venue]');
+              const place = field.querySelector('select[name=code]');
+              const groups = Array.from(place.querySelectorAll('optgroup'));
+              const initial = place.selectedOptions[0];
+              for (const group of groups) venue.add(new Option(group.label, group.label));
+              venue.value = initial.parentElement.label;
+              function showPlaces(selected) {
+                const group = groups[venue.selectedIndex];
+                const prompt = new Option('Выберите баннер или экран', '');
+                prompt.disabled = true;
+                const prefix = group.label + ' · ';
+                const choices = Array.from(group.children, option => {
+                  const title = option.textContent;
+                  return new Option(title.startsWith(prefix) ? title.slice(prefix.length) : title, option.value);
+                });
+                place.replaceChildren(prompt, ...choices);
+                place.value = selected;
+              }
+              showPlaces(initial.value);
+              venue.addEventListener('change', () => showPlaces(''));
+              venue.parentElement.hidden = false;
+            })()</script>""")
+
+
+def booking_form(place, search, values, *, reporting, places=(), edit=0, checked=False, quick=False, initial=None, reviewing=False,
                  confirming_hold=False):
+    code = place["code"]
+    location = hidden("code", code)
+    if edit:
+        location += f'<p class="booking-fixed-place"><strong>Рекламное место</strong><br>{e(place["title"])} · {e(code)}</p>'
+    elif places:
+        location = booking_location(places, code)
     request_key = values.get("request_key") or secrets.token_urlsafe(24)
     selected_kind = values.get("kind", "hold")
     choice = "".join(f'<option value="{key}" {"selected" if key == selected_kind else ""}>{name}</option>'
@@ -157,7 +205,7 @@ def booking_form(code, search, values, *, reporting, edit=0, checked=False, quic
                  'Переношу запись с бумажного листка</label>')
     original = "".join(hidden("initial_" + k, v) for k, v in (initial or {}).items())
     button = "Подтвердить изменения" if reviewing else "Сохранить бронь" if quick else "Сохранить"
-    return f'''<form class="reg-form" method="post" action="{ROOT}/save">{original}{hidden("code", code)}{hidden("search", search) if search else ""}{hidden("view", "reserve") if quick else ""}
+    return f'''<form class="reg-form" method="post" action="{ROOT}/save">{original}{location}{hidden("search", search) if search else ""}{hidden("view", "reserve") if quick else ""}
                 {hidden('request_key', request_key) if not edit else ''}{hidden("from_picker", 1) if checked or quick or values.get("from_picker") else ""}{hidden('entry_id', edit)}{hidden('revision', values.get('revision', 0))}
                 <label>Кампания<input required maxlength="100" name="reference" value="{e(values.get('reference', ''))}"></label>
                 {date_fields(values.get('starts', ''), values.get('ends', ''))}
@@ -176,6 +224,8 @@ def install(app, services, admin_page, stylesheet):
         return "Гость" if demo and key == GUEST else registry.editor(key)
 
     def is_admin(req):
+        if COOKIE in req.cookies:
+            return False  # После личного входа реестр использует выбранный профиль.
         token = req.cookies.get("admin_token", "")
         return bool(token) and secrets.compare_digest(token.encode(), services.settings.admin_token.encode())
 
@@ -195,7 +245,7 @@ def install(app, services, admin_page, stylesheet):
     def login_form(error="", *, status=None, admin_only=False, **destination):
         fields = "".join(hidden(k, v) for k, v in destination.items() if v)
         action = ROOT + "/login"
-        if demo or admin_only:
+        if (demo and destination.get("view") != "mine") or admin_only:
             guest = ""
             if demo:
                 # С гостевым входом из отчёта открываем каталог того же месяца.
@@ -221,12 +271,18 @@ def install(app, services, admin_page, stylesheet):
 
     def show(req, code="", month="", edit=0, message="", status=200, access_key="", preview=None, venue="", medium=None,
              view="", free=False, basis="start", metric="", download="", draft=None, start="", end="", group="mall", member="", search="", saved=0, conflict=False, needs_check=False, initial=None):
-        admin, reporting, actor, _ = access(req)
+        admin, reporting, actor, guest = access(req)
         origin = catalog_filters(search)
         search = urlencode(origin)
-        is_report = view == "report"
+        personal = view == "mine"
+        is_report = view in ("report", "mine")
         basis = "confirmed" if basis == "confirmed" else "start"
-        if not actor or (is_report and not reporting):
+        if personal and reporting:
+            return back(month=month, view="report")
+        if personal and (not actor or guest):
+            return login_form("Для личной статистики войдите с кодом менеджера.", status=403 if guest else 401,
+                              view="mine", month=month, download=download)
+        if not actor or (view == "report" and not reporting):
             denied = is_report and bool(actor)
             return login_form("Отчёт доступен администратору." if denied else "", admin_only=is_report,
                               status=(403 if denied else 401) if is_report else None, code=code, month=month, search=search,
@@ -248,7 +304,13 @@ def install(app, services, admin_page, stylesheet):
                 selected, date_error = None, str(exc)
         first = month_start(month, default)
         month = first.isoformat()[:7]
-        if is_report and (metric or download):
+        if personal:
+            if download not in ("", "csv"):
+                return Response("Неизвестный формат отчёта.", status_code=400)
+            rows = registry.sales_lines(first, False, "", "all", owner=actor)
+            if download:
+                return csv_download(rows, f"my-sales-{month}")
+        elif is_report and (metric or download):
             if (metric and metric not in placements_report.METRICS) or download not in ("", "csv"):
                 return Response("Неизвестный вариант отчёта.", status_code=400)
             rows = registry.sales_lines(first, basis == "confirmed", venue, "sold" if metric == "deals" else metric or "all")
@@ -256,11 +318,8 @@ def install(app, services, admin_page, stylesheet):
                 rows = placements_report.group_rows(rows, group, member)
             if download:
                 filename = f"sales-{month}-{basis}-{metric or 'all'}"
-                localized = quote(f"{filename}{' — ' + venue[:80] if venue else ''}.csv", safe="")
-                return Response(placements_report.csv_bytes(rows), media_type="text/csv; charset=utf-8",
-                                headers={"Cache-Control": "private, no-store", "Content-Disposition":
-                                         f"""attachment; filename="{filename}.csv"; filename*=UTF-8''{localized}"""})
-        title = "Отчёт по продажам" if is_report else ("Реестр рекламных мест" if overview else "Бронирование")
+                return csv_download(rows, filename, venue)
+        title = {"mine": "Моя статистика", "report": "Отчёт по продажам"}.get(view, "Реестр рекламных мест" if overview else "Бронирование")
         body = f'<div class="reg-head"><h1>{title}</h1>'
         if not admin:
             label = "Администратор" if reporting else actor
@@ -303,7 +362,7 @@ def install(app, services, admin_page, stylesheet):
                 entry = next((r for r in registry.entries(code) if r["id"] == saved), None)
                 if not entry:
                     return render(admin, body + "<p>Запись не найдена.</p></section>", 404)
-                body += booking_receipt(entry, code)
+                body += booking_receipt(entry, target)
             else:
                 if draft is None and selected:
                     slots = registry.free_slots(code, *selected, today)
@@ -311,7 +370,7 @@ def install(app, services, admin_page, stylesheet):
                         warning = str(UnverifiedSale(*selected)) if slots is None else "Доступность изменилась. Выберите другие даты."
                         body += f'<p role="status" class="reg-message">{e(warning)}</p>'
                 values = draft if draft is not None else {"starts":start, "ends":end}
-                body += booking_form(code, search, values, reporting=reporting, quick=True)
+                body += booking_form(target, search, values, reporting=reporting, quick=True)
             body += f'<a class="cat-link" href="{calendar_url}">Календарь места</a></section>'
             return render(admin, body + placements_dates.period_dialog(first, today), status)
         sections = [
@@ -321,8 +380,12 @@ def install(app, services, admin_page, stylesheet):
         ]
         if reporting:
             sections.append(("Отчёт", href(view="report", month=month), is_report))
+        elif not guest:
+            sections.append(("Моя статистика", href(view="mine", month=month), personal))
         body += '<nav class="reg-tabs" aria-label="Разделы реестра">' + "".join(
             f'<a href="{url}" {"aria-current=page" if active else ""}>{label}</a>' for label, url, active in sections) + '</nav>'
+        if personal:
+            return render(admin, body + placements_report.personal_body(rows, first, today))
         if is_report:
             if metric == "deals":
                 return render(admin, body + placements_report.deals_body(rows, first, today, basis, venue, group, member))
@@ -333,7 +396,7 @@ def install(app, services, admin_page, stylesheet):
             entries = registry.entries(place["code"])
             saved_entry = next((r for r in entries if r["id"] == saved), None)
             if saved_entry:
-                body += booking_receipt(saved_entry, place["code"])
+                body += booking_receipt(saved_entry, place)
         if overview:
             body += catalog(places, bookings, first, today, venue, medium or "", free, options,
                             start=start, end=end, selected=selected, error=date_error)
@@ -381,11 +444,11 @@ def install(app, services, admin_page, stylesheet):
             baseline = edit_fields(entry, reporting) if entry else None
             if entry and draft and not conflict and initial:
                 baseline = initial
-            form = booking_form(code, search, values, reporting=reporting, edit=edit, checked=selected,
+            form = booking_form(place, search, values, reporting=reporting, places=places, edit=edit, checked=selected,
                                 initial=baseline, reviewing=conflict, confirming_hold=entry is not None and entry["kind"] == "hold")
             body += f'''<details id="booking" class="card" open><summary>{'Изменить запись' if entry else 'Добавить размещение'}</summary>
                 {note}{form}</details>'''
-            body += '<div class="card"><h2>Записи за месяц</h2>'
+            body += f'<div class="card"><h2>Записи за месяц</h2><p class="muted">{e(place["title"])}</p>'
             visible = [r for r in entries if r["starts"][:7] <= month <= r["ends"][:7]]
             for r in visible:
                 link = ROOT + "?" + urlencode({"code": code, "month": month, "edit": r["id"], **({"search": search} if search else {})})
@@ -460,7 +523,7 @@ def install(app, services, admin_page, stylesheet):
                     start: str = Form(""), end: str = Form(""), group: str = Form(""), member: str = Form(""), search: str = Form("")):
         destination = dict(search=urlencode(catalog_filters(search)), code=code, month=month, venue=venue, medium=medium, view=view, free="1" if free else "",
                            basis=basis if view == "report" else "", metric=metric if view == "report" else "",
-                           download=download if view == "report" else "", start=start, end=end, group=group if view == "report" else "", member=member if view == "report" else "")
+                           download=download if view in ("report", "mine") else "", start=start, end=end, group=group if view == "report" else "", member=member if view == "report" else "")
         if mode == "guest" and demo:
             credential = GUEST
             if view == "report":
@@ -478,9 +541,13 @@ def install(app, services, admin_page, stylesheet):
         return response
 
     @app.post(ROOT + "/logout")
-    async def logout():
+    async def logout(request: Request):
         response = back()
-        response.delete_cookie(COOKIE, path=ROOT)
+        if COOKIE in request.cookies and request.cookies.get("admin_token"):
+            # Выход из личного кабинета на общем устройстве не открывает админку реестра.
+            response.set_cookie(COOKIE, "", path=ROOT, httponly=True, secure=request.url.scheme == "https", samesite="strict")
+        else:
+            response.delete_cookie(COOKIE, path=ROOT)
         return response
 
     @app.post(ROOT + "/seed")
