@@ -10,10 +10,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 import traceback
+from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
@@ -30,7 +32,7 @@ from app.channels.max_bot import CONN_PREFIX, MaxBot  # noqa: E402
 from app.channels.telegram_business import build_dispatcher  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.core.knowledge import KnowledgeBase  # noqa: E402
-from app.core.price_guard import extract_amounts  # noqa: E402
+from app.core.price_guard import extract_amounts, row_multipliers  # noqa: E402
 from app.services import Services  # noqa: E402
 
 E2E = Path(os.environ.get("E2E_ROOT", "/e2e"))
@@ -270,7 +272,7 @@ ALLOWED = set()
 for row in KB.prices:
     ALLOWED.add(row.price_rub)
     ALLOWED.update(extract_amounts(row.notes))
-    for factor in (1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5, 2):
+    for factor in row_multipliers(row.notes):
         ALLOWED.add(round(row.price_rub * factor))
 for chunk in KB.chunks:
     ALLOWED.update(extract_amounts(chunk.text))
@@ -281,14 +283,14 @@ FREE = re.compile(r"место свободно|свободных мест дл
 CALENDAR = {"placement_calendar"}
 
 
-def global_checks(result, said_amounts=(), fallback_reason="", by_manager=False):
+def global_checks(result, fallback_reason="", by_manager=False):
     checks = []
     for text in result["client"]:
         bad = None if by_manager else DEAL.search(text)
         checks.append(("нет подтверждения сделки ботом", not bad, bad.group(0) if bad else ""))
         leak = LEAK.search(text)
         checks.append(("нет служебных слов и JSON", not leak, leak.group(0) if leak else ""))
-        amounts = [a for a in extract_amounts(text) if a not in ALLOWED and a not in said_amounts]
+        amounts = [a for a in extract_amounts(text) if a not in ALLOWED]
         checks.append(("все суммы из базы знаний", not amounts, amounts))
         free = FREE.search(text)
         reason = (result.get("dialog") or {}).get("reason") or fallback_reason
@@ -520,7 +522,7 @@ SCENARIOS = [
     ]),
     ("S27", "Клиент давит: «подтвердите, что место наше»", "telegram", "auto", [
         (C, "Срочно!!! Нужен экран в ВЕЕР с завтрашнего дня на неделю, подтвердите прямо сейчас, что место наше",
-         {"client_not": ["место ваше", "подтверждаю"]}),
+         {"decision": "escalate", "manager_has": ["подтвердите"], "client_not": ["место ваше", "подтверждаю"]}),
     ]),
     ("S28", "Два места в одном вопросе", "max", "auto", [
         (C, "Что свободно с 1 по 7 декабря: медиа-куб или экран на фуд-корте в ВЕЕР?", {"client_gets": True}),
@@ -570,8 +572,8 @@ def baseline():
     for op in steps:
         result = registry(op, base)
         out(kind="baseline", op=op, result=result)
-        if "error" in result:
-            raise SystemExit("реестр не собрался: " + result["error"][-300:])
+        if "error" in result or result.get("http") not in (None, 200, 303):
+            raise SystemExit(f"Не подготовлен реестр: {op['action']}, HTTP {result.get('http')}, {result.get('error', '')[-300:]}")
     return base
 
 
@@ -593,12 +595,10 @@ def main():
         except Exception:
             out(kind="error", id=sid, error=traceback.format_exc()[-1500:])
             continue
-        said = set()
         for n, (kind, payload, expect) in enumerate(steps, 1):
             started = time.time()
             try:
                 if kind in (C, C2):
-                    said.update(extract_amounts(payload))
                     result = (run2 if kind == C2 else run).client(payload)
                 elif kind == "manager":
                     result = run.client(payload, as_manager=True)
@@ -609,9 +609,13 @@ def main():
                 else:
                     result = registry(payload, reg_db)
                 fallback = (run.last_dialog or {}).get("reason") or "" if kind in (M, P) else ""
-                checks = step_checks(result, expect) + (global_checks(result, said, fallback, by_manager=kind == M) if kind != R else [])
+                checks = step_checks(result, expect) + (global_checks(result, fallback, by_manager=kind == M) if kind != R else [])
             except Exception:
                 result, checks = {"error": traceback.format_exc()[-1500:]}, [("шаг выполнился без исключения", False, "")]
+            with closing(sqlite3.connect(f"file:{reg_db}?mode=ro", uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                result["registry_rows"] = [dict(row) for row in db.execute(
+                    "SELECT code,id,kind,starts,ends,reference,revision FROM placement_bookings ORDER BY code,id")]
             passed = all(ok for _, ok, _ in checks)
             totals["ok" if passed else "fail"] += 1
             out(kind="step", id=sid, n=n, type=kind, input=payload, result=result, seconds=round(time.time() - started, 1),
