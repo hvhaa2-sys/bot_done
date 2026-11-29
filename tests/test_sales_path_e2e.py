@@ -173,3 +173,9 @@ def test_new_period_after_take_it_replaces_booking_link(registry, monkeypatch):
     services = SimpleNamespace(calendar_reader=registry, local_now=lambda: NOW)
     url = asyncio.run(manager_booking_url(services, "Да, так берём", final.text))
     assert "start=2026-12-05" in url and "end=2026-12-20" in url
+
+
+@pytest.mark.parametrize("intro", ["А всё-таки", "всетаки", "таки"])
+def test_box_after_change_of_mind(registry, intro):
+    reply = ask(registry, f"{intro}, короб №1 в ДЕПО свободен с 1 по 7 декабря?")
+    assert reply.reason == "placement_calendar" and "ДП-СКБ1-А" in reply.text
