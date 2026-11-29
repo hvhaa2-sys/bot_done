@@ -38,6 +38,16 @@ CREATE TABLE IF NOT EXISTS placement_bookings (
 );
 CREATE INDEX IF NOT EXISTS placements_on_date ON placement_bookings(code, starts, ends);
 CREATE TABLE IF NOT EXISTS placement_editors (name TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS placement_history (
+    booking_id INTEGER NOT NULL REFERENCES placement_bookings(id), revision INTEGER NOT NULL,
+    changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, actor TEXT NOT NULL,
+    old_start TEXT, old_end TEXT, old_kind TEXT, starts TEXT NOT NULL, ends TEXT NOT NULL, kind TEXT NOT NULL,
+    PRIMARY KEY(booking_id,revision));
+CREATE TABLE IF NOT EXISTS placement_paper_entries (
+    code TEXT NOT NULL REFERENCES placement_places(code), gid TEXT NOT NULL,
+    booking_id INTEGER NOT NULL UNIQUE REFERENCES placement_bookings(id), PRIMARY KEY(code,gid));
+CREATE TABLE IF NOT EXISTS placement_review_skips (
+    code TEXT NOT NULL REFERENCES placement_places(code), month TEXT NOT NULL, PRIMARY KEY(code,month));
 """
 STATES = {"hold": "Предварительная бронь", "booked": "Размещение", "cancelled": "Отменено"}
 
@@ -324,7 +334,7 @@ class Placements:
     def save(self, code: str, start: str, end: str, kind: str, reference: str, actor: str,
              entry_id: int = 0, revision: int = 0, *, today: date | None = None,
              sale: tuple[str | None, int | None] | None = None, guest: bool = False,
-             request_key: str = "", legacy_form: bool = False, from_picker: bool = False, transfer: bool = False):
+             request_key: str = "", legacy_form: bool = False, from_picker: bool = False, transfer: bool = False, paper_gid: str = ""):
         first, last = period(start, end)
         start, end = first.isoformat(), last.isoformat()
         if kind not in STATES or (kind == "cancelled" and not entry_id):
@@ -343,6 +353,8 @@ class Placements:
                 payload = [code, start, end, kind, reference, sale]
                 if transfer:
                     payload.append("paper")  # Сохраняем совместимость с ключами обычных записей из старых форм.
+                if paper_gid:
+                    payload.append(paper_gid)
                 digest = hashlib.sha256(json.dumps(payload).encode()).hexdigest()
                 previous = db.execute("SELECT id,request_digest FROM placement_bookings WHERE created_by=? AND request_key=?",
                                       (actor, request_key)).fetchone()
@@ -350,6 +362,13 @@ class Placements:
                     if previous["request_digest"] != digest:
                         raise ValueError("Эта форма уже сохранена. Для новой брони откройте новую форму.")
                     return previous["id"]
+            if paper_gid:
+                if not transfer or entry_id:
+                    raise ValueError("Исходную строку можно перенести только новой записью.")
+                existing = db.execute("SELECT booking_id FROM placement_paper_entries WHERE code=? AND gid=?",
+                                      (code, paper_gid)).fetchone()
+                if existing:
+                    raise ValueError("Эту строку уже перенесли. Откройте существующую бронь.")
             elif legacy_form and not entry_id and place["medium"] == "screen":
                 if db.execute("""SELECT 1 FROM placement_bookings WHERE code=? AND starts=? AND ends=?
                                  AND kind=? AND reference=? AND actor=?""",
@@ -421,7 +440,34 @@ class Placements:
             if sale is not None:
                 db.execute("UPDATE placement_bookings SET seller=?,sale_kopecks=? WHERE id=?", (*sale, entry_id))
 
+            if paper_gid:
+                db.execute("INSERT INTO placement_paper_entries VALUES (?,?,?)", (code, paper_gid, entry_id))
+            db.execute("""INSERT INTO placement_history
+                          (booking_id,revision,actor,old_start,old_end,old_kind,starts,ends,kind)
+                          VALUES(?,?,?,?,?,?,?,?,?)""",
+                       (entry_id, current["revision"]+1 if current else 1, actor,
+                        current["starts"] if current else None, current["ends"] if current else None,
+                        current["kind"] if current else None, start, end, kind))
             return entry_id
+
+    def history(self, booking_id):
+        with self.connection() as db:
+            return db.execute("SELECT * FROM placement_history WHERE booking_id=? ORDER BY revision DESC",
+                              (booking_id,)).fetchall()
+
+    def paper_progress(self, month):
+        with self.connection() as db:
+            skipped = {r[0] for r in db.execute("SELECT code FROM placement_review_skips WHERE month=?", (month,))}
+            imported = {r["code"]: r for r in db.execute("""SELECT p.code,p.gid,b.id,b.starts,b.ends,b.kind
+                        FROM placement_paper_entries p JOIN placement_bookings b ON b.id=p.booking_id""")}
+            return skipped, imported
+
+    def skip_review(self, code, month, skip):
+        with self.connection(write=True) as db:
+            if skip:
+                db.execute("INSERT OR IGNORE INTO placement_review_skips VALUES (?,?)", (code, month))
+            else:
+                db.execute("DELETE FROM placement_review_skips WHERE code=? AND month=?", (code, month))
 
     def period_options(self, code: str, first: date, last: date, today: date):
         with self.connection() as db:
