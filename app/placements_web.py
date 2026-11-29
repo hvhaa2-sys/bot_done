@@ -11,7 +11,7 @@ from urllib.parse import quote, urlencode
 from fastapi import Form, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
-from . import placements_dates, placements_report
+from . import placement_materials, placement_review, placements_dates, placements_report
 from .placements import FORMATS, FRESH_DAYS, STATES, RevisionConflict, UnverifiedMove, UnverifiedSale, day_capacity, period, sale_details
 from .placements_catalog import CATALOG_STYLE, catalog, catalog_filters, href, month_picker, photo_path
 
@@ -20,10 +20,14 @@ from .placements_dates import date_fields
 ROOT = "/placements"
 COOKIE = "placement_key"
 GUEST = "guest"
-WRITES = {ROOT + path for path in ("/save", "/verify", "/logout", "/preview")}
+WRITES = {ROOT + path for path in ("/save", "/verify", "/logout", "/preview", "/review")}
 
 STYLE = """
 @view-transition {navigation:none}
+.reg-surface .review-filters {align-items:end}
+.reg-surface .reg-form .review-check {display:flex;align-items:center;gap:10px}
+.reg-surface .reg-form .review-check input {width:20px;height:20px;min-height:20px;flex:none}
+.reg-surface .review-skip {margin-top:12px}
 .reg-form input[type=date],.reg-head input[type=month] {font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px}
 .reg-head,.reg-legend,.reg-dates,.reg-grid {display:flex;gap:12px;align-items:end;flex-wrap:wrap}
 .reg-head {justify-content:space-between;margin-bottom:20px}
@@ -199,13 +203,13 @@ def booking_form(place, search, values, *, reporting, places=(), edit=0, checked
     if quick and financial:
         financial = f'<details class="reserve-sale"><summary>Данные продажи</summary>{financial}</details>'
     paper = ""
-    if not edit or confirming_hold:
+    if (not edit and quick != "client") or confirming_hold:
         paper = (f'<label class="paper-transfer{" on-confirmation" if edit else ""}">'
                  f'<input type="checkbox" name="transfer" value="1"{" checked" if values.get("transfer") else ""}>'
                  'Переношу запись с бумажного листка</label>')
     original = "".join(hidden("initial_" + k, v) for k, v in (initial or {}).items())
     button = "Подтвердить изменения" if reviewing else "Сохранить бронь" if quick else "Сохранить"
-    return f'''<form class="reg-form" method="post" action="{ROOT}/save">{original}{location}{hidden("search", search) if search else ""}{hidden("view", "reserve") if quick else ""}
+    return f'''<form class="reg-form" method="post" action="{ROOT}/save">{original}{location}{hidden("search", search) if search else ""}{hidden("view", "client" if quick == "client" else "reserve") if quick else ""}
                 {hidden('request_key', request_key) if not edit else ''}{hidden("from_picker", 1) if checked or quick or values.get("from_picker") else ""}{hidden('entry_id', edit)}{hidden('revision', values.get('revision', 0))}
                 <label>Кампания<input required maxlength="100" name="reference" value="{e(values.get('reference', ''))}"></label>
                 {date_fields(values.get('starts', ''), values.get('ends', ''))}
@@ -288,7 +292,22 @@ def install(app, services, admin_page, stylesheet):
                               status=(403 if denied else 401) if is_report else None, code=code, month=month, search=search,
                               venue=venue, medium=medium, view=view, free="1" if free else "", basis=basis if is_report else "",
                               metric=metric if is_report else "", download=download if is_report else "", start=start, end=end, group=group if is_report else "", member=member if is_report else "")
-        overview = view not in ("booking", "reserve") and not code
+        materials = services.settings.db_path.parent / "placement_materials"
+        if view == "review":
+            if guest or demo:
+                return Response(status_code=403)
+            today = services.local_now().date()
+            first = month_start(month, today + timedelta(days=7))
+            source = placement_review.inventory(materials)
+            return render(admin, placement_review.page(registry, source, first, today, venue, code, message, draft), status)
+        if view == "materials":
+            if guest or demo:
+                return Response(status_code=403)
+            files = placement_materials.file_list(materials, reporting)
+            if "file" in req.query_params:
+                return placement_materials.download(materials, req.query_params["file"], files)
+            return render(admin, placement_materials.library(files))
+        overview = view not in ("booking", "reserve", "client") and not code
         today = services.local_now().date()
         # В последнюю неделю месяца первым открываем план на следующий месяц.
         default = today + timedelta(days=7) if overview and not is_report else today
@@ -327,6 +346,10 @@ def install(app, services, admin_page, stylesheet):
         if demo:
             body += '<p class="muted">Учебный календарь · брони видны всем по ссылке</p>'
         body += "</div>"
+        if not demo and (materials / "index.json").is_file():
+            body += '<p><a href="/placements?view=materials">Материалы по рекламе</a></p>'
+            if view in ("booking", "reserve") or code:
+                body += placement_materials.source_note(materials, code)
         if date_error and not overview:
             message = date_error
         if message:
@@ -349,7 +372,7 @@ def install(app, services, admin_page, stylesheet):
             place = target if target in visible_places else next(iter(visible_places), None)
             if code and target is None:
                 place = None
-        if view == "reserve":
+        if view in ("reserve", "client"):
             back_url = href(**origin) if origin else href(month=month)
             body += f'<nav class="reserve-nav"><a href="{back_url}" >К результатам подбора</a></nav>'
             if not target:
@@ -370,7 +393,7 @@ def install(app, services, admin_page, stylesheet):
                         warning = str(UnverifiedSale(*selected)) if slots is None else "Доступность изменилась. Выберите другие даты."
                         body += f'<p role="status" class="reg-message">{e(warning)}</p>'
                 values = draft if draft is not None else {"starts":start, "ends":end}
-                body += booking_form(target, search, values, reporting=reporting, quick=True)
+                body += booking_form(target, search, values, reporting=reporting, quick="client" if view == "client" else True)
             body += f'<a class="cat-link" href="{calendar_url}">Календарь места</a></section>'
             return render(admin, body + placements_dates.period_dialog(first, today), status)
         sections = [
@@ -378,6 +401,8 @@ def install(app, services, admin_page, stylesheet):
              href(**origin) if origin else href(month=month), overview and not is_report),
             ("Бронирование", href(view="booking", month=month, venue=venue, medium=medium), not overview and not is_report),
         ]
+        if not demo and (materials / "inventory.json").is_file():
+            sections.append(("Сверка с листком", href(view="review", month=month, venue=venue), False))
         if reporting:
             sections.append(("Отчёт", href(view="report", month=month), is_report))
         elif not guest:
@@ -448,6 +473,8 @@ def install(app, services, admin_page, stylesheet):
                                 initial=baseline, reviewing=conflict, confirming_hold=entry is not None and entry["kind"] == "hold")
             body += f'''<details id="booking" class="card" open><summary>{'Изменить запись' if entry else 'Добавить размещение'}</summary>
                 {note}{form}</details>'''
+            if entry and not guest:
+                body += placement_review.history_body(registry.history(edit))
             body += f'<div class="card"><h2>Записи за месяц</h2><p class="muted">{e(place["title"])}</p>'
             visible = [r for r in entries if r["starts"][:7] <= month <= r["ends"][:7]]
             for r in visible:
@@ -578,6 +605,48 @@ def install(app, services, admin_page, stylesheet):
             return show(request, message=str(exc), status=400)
         return show(request, message=f"Код для {name.strip()} готов.", access_key=key)
 
+    @app.post(ROOT + "/review")
+    async def review(request: Request, action: str = Form(), code: str = Form(), venue: str = Form(), month: str = Form()):
+        _, _, actor, guest = access(request)
+        if not actor or guest or demo:
+            return Response(status_code=403 if actor else 401)
+        source = placement_review.inventory(services.settings.db_path.parent / "placement_materials")
+        row = source.get(code)
+        if not row or row["venue"] != venue or not registry.has_place(code):
+            return Response("Исходное место не найдено.", status_code=404)
+        form = dict(await request.form())
+        today = services.local_now().date()
+        try:
+            first = date.fromisoformat(month + "-01")
+            if first.isoformat()[:7] != month:
+                raise ValueError("Выберите месяц сверки.")
+            if action in ("skip", "resume"):
+                registry.skip_review(code, month, action == "skip")
+                return back(code if action == "resume" else "", month, view="review", venue=venue)
+            start, end = period(form.get("start", ""), form.get("end", ""))
+            if start.isoformat()[:7] > month or end.isoformat()[:7] < month:
+                raise ValueError("Даты должны пересекаться с выбранным месяцем.")
+            if action == "book":
+                if not form.get("request_key") or form.get("kind") not in ("hold", "booked"):
+                    raise ValueError("Откройте форму заново и выберите статус.")
+                registry.save(code, start.isoformat(), end.isoformat(), form["kind"], form.get("reference", ""), actor,
+                              today=today, transfer=True, request_key=form["request_key"],
+                              paper_gid=row["gid"] if placement_review.sold(row, first) else "")
+            elif action == "verify":
+                if start < first or end.month != first.month or end.year != first.year or form.get("confirmed") != "1":
+                    raise ValueError("Выберите период внутри месяца и подтвердите сверку с листком.")
+                if (placement_review.sold(row, first) and code not in registry.paper_progress(month)[1]
+                        and form.get("source_reviewed") != "1"):
+                    raise ValueError("Проверьте пометку «Продано» в исходном файле.")
+                capacity = str(form.get("capacity", ""))
+                registry.verify(code, start.isoformat(), end.isoformat(), actor, today,
+                                int(capacity) if capacity.isdecimal() else None)
+            else:
+                raise ValueError("Неизвестное действие.")
+        except ValueError as exc:
+            return show(request, code, month, view="review", venue=venue, draft=form, message=str(exc), status=400)
+        return back(code, month, view="review", venue=venue)
+
     @app.post(ROOT + "/preview")
     async def preview(request: Request, code: str = Form(), start: str = Form(), end: str = Form(), search: str = Form("")):
         if not is_admin(request) and not editor(request.cookies.get(COOKIE, "")):
@@ -601,9 +670,9 @@ def install(app, services, admin_page, stylesheet):
         form = await request.form()
         search = urlencode(catalog_filters(str(form.get("search", ""))))
         sale = None
-        view = "reserve" if form.get("view") == "reserve" and not entry_id else ""
-        from_picker = view == "reserve" or form.get("from_picker") == "1"
-        transfer = form.get("transfer") == "1"
+        view = form["view"] if form.get("view") in ("reserve", "client") and not entry_id else ""
+        from_picker = view in ("reserve", "client") or form.get("from_picker") == "1"
+        transfer = view != "client" and form.get("transfer") == "1"
         request_key = str(form.get("request_key", ""))
         draft = dict(reference=reference, kind=kind, starts=start, ends=end, revision=revision,
                      request_key=request_key, from_picker=from_picker, transfer=transfer)
