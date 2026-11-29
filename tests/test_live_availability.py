@@ -73,3 +73,61 @@ def test_reader_down_never_reports_free(calendar):
     offline.places.side_effect = sqlite3.OperationalError("offline")
     assert ask(offline, "ДП-Ф2 на 17–19.12 можно взять?").reason == "calendar_unavailable"
 
+
+def remember(*questions):
+    from app.core.conversation import Conversation
+    from app.core.knowledge import KnowledgeBase, PriceRow
+
+    rows = [PriceRow("Цифровой экран", "Бутово Молл, Москва — infodesk", "1 месяц", 30000, ""),
+            PriceRow("Цифровой экран", "ВЕЕР Молл, Екатеринбург — атриум", "1 месяц", 30000, ""),
+            PriceRow("Баннер", "ДЕПО Молл, Нижний Тагил — фуд-корт", "1 месяц", 20000, ""),
+            PriceRow("Лайтбокс", "ТРЦ «Фан-Фан», Екатеринбург — вход", "1 месяц", 15000, "")]
+    kb = KnowledgeBase([], rows, [])
+    state = Conversation()
+    for question in questions:
+        state.observe(kb, question)
+    return state
+
+
+def test_free_question_without_place_or_dates_asks_both(calendar):
+    question = "а свободно ли место?"
+    prompt = ask(calendar, question)
+    assert prompt.is_answer and prompt.reason == "calendar_place"
+    assert prompt.text.startswith("Какое рекламное место и на какие даты проверить?")
+    assert ask(calendar, "свободно?").reason == "calendar_place"
+    history = [(question, prompt.text)]
+    assert "уже занят" in ask(calendar, "ДП-Ф2 с 17 по 19 декабря", history).text
+    dates_prompt = ask(calendar, "ДП-Ф2", history)
+    assert dates_prompt.reason == "calendar_period"
+    assert "место свободно" in ask(calendar, "на 20 декабря", [("ДП-Ф2", dates_prompt.text)]).text
+    place_prompt = ask(calendar, "на 20 декабря", history)
+    assert place_prompt.reason == "calendar_place" and "20.12.2026 — 20.12.2026" in place_prompt.text
+    assert "место свободно" in ask(calendar, "ДП-Ф2", [("на 20 декабря", place_prompt.text)]).text
+    assert ask(calendar, "а сколько стоит?", history) is None
+    assert ask(calendar, "а свободно ли место со скидкой?") is None
+
+
+def test_free_question_uses_place_named_earlier(calendar):
+    def reply(question, *earlier):
+        kb = SimpleNamespace(matched_stop_topic=lambda q: None)
+        return calendar_reply(calendar, question, [], datetime(2026, 11, 29), SimpleNamespace(
+            kb=kb, holding_message="Уточню"), remember(*earlier))
+
+    one = reply("а свободно ли место?", "сколько стоит экран в Бутово Молл?")
+    assert one.reason == "calendar_period" and "Бутово Молл · экран infodesk" in one.text
+    several = reply("а свободно?", "баннер на фуд-корте в ДЕПО сколько?")
+    assert several.reason == "calendar_place" and all(f"ДП-Ф{i}" in several.text for i in range(1, 5))
+    assert "ДП-Э1" not in several.text and "ВР-Э5" not in several.text
+    calendar.verify("БМ-Э1", "2026-12-01", "2026-12-31", "Тест", date(2026, 11, 29), capacity=3)
+    direct = reply("а на 20–21 декабря свободно?", "сколько стоит экран в Бутово Молл?")
+    assert direct.reason == "placement_calendar" and "Бутово Молл · экран infodesk, 20.12.2026" in direct.text
+    unlisted = reply("а свободно ли место?", "лайтбокс в Фан-Фане сколько?")
+    assert not unlisted.is_answer and unlisted.reason == "calendar_unlisted"
+
+
+def test_free_question_with_unclear_place_lists_options(calendar):
+    screens = ask(calendar, "экран в ВЕЕРе свободен?")
+    assert screens.reason == "calendar_place" and "ВР-Э2" in screens.text and "ВР-Э5" in screens.text
+    with_dates = ask(calendar, "экран в ВЕЕРе свободен с 1 по 7 декабря?")
+    assert with_dates.text.startswith("Какое рекламное место проверить на 01.12.2026 — 07.12.2026?")
+    assert ask(calendar, "свободна ли Катя?") is None

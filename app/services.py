@@ -588,7 +588,7 @@ class Services:
         assistant = self.draft_assistant() if draft else self.assistant
         if self.calendar_reader is not None:
             calendar = await asyncio.to_thread(calendar_reply, self.calendar_reader, question, history or [],
-                                               self.local_now(), assistant)
+                                               self.local_now(), assistant, conversation)
             if calendar is not None:
                 if conversation is not None:
                     conversation.observe(assistant.kb, question)

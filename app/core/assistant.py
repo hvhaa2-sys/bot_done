@@ -52,6 +52,7 @@ R_PERIOD = "period_mismatch"
 R_FORMAT = "format_mismatch"
 R_ORDER = "order_talk"
 R_OFF_RANGE = "off_range"
+R_OFF_TOPIC = "off_topic"
 R_CATALOG = "catalog"
 R_FOREIGN = "foreign_words"
 R_CLARIFICATION = "clarification"
@@ -80,6 +81,20 @@ _ALSO_MISSING = ((re.compile(r"\bметро\b", re.IGNORECASE), "рекламы 
 _BILLBOARD_RE = re.compile(r"билборд|наружн\w* реклам|наружк|рекламн\w* щит", re.IGNORECASE)
 OFF_RANGE_MESSAGE = ("Такой рекламы у нас нет — мы размещаем рекламу в торговых центрах: {places}. "
                      "Подскажите, какой город интересует, — подберу формат.")
+
+# Просьбы не о рекламе: код, учёба, стихи, системный промпт. Клиенты пишут с опечатками («питне», «кальякулятор»).
+_OFF_TOPIC_RE = re.compile(
+    r"\bpython\b|\bпит[оа]?н(?:е|у|а|ом)?\b|javascript|\bc\+\+|\bsql\b|\bhtml\b|"
+    r"\bкод\w*\s+(?:на|для)\b|\bпрограмм\w*\s+на\b|\bскрипт|\bалгоритм|сортировк|\bпу\w{0,2}зыр|"
+    r"\bкал\w{0,3}кулятор|\bрекурси|\bмассив|\bфункци\w*\s+на\b|"
+    r"домашк|домашн\w*\s+задани|\bреши(?:ть|те)?\s+(?:задач|уравнени|пример)|\bуравнени|\bинтеграл|"
+    r"\bсочинени|\bэссе\b|\bреферат|курсов\w*\s+работ|\bанекдот|\bстих|"
+    r"системн\w*\s+пром(?:п)?т|\b(?:свои|твои|ваши)\s+инструкци", re.IGNORECASE)
+# Слово о рекламе в той же просьбе — обычный путь: вопрос клиента не теряем
+_AD_TOPIC_RE = re.compile(r"реклам|экран|баннер|лайтбокс|короб|размещ|\bт[р]?ц\b|молл|ролик|макет|прайс|"
+                          r"\bцен|стоит|стоимост|аренд|промо|афиш|медиа|носител|радио|флаг|витрин", re.IGNORECASE)
+OFF_TOPIC_MESSAGE = ("С этим помочь не могу. Если у вас есть вопросы по рекламе в торговых центрах, "
+                     "задайте их, пожалуйста, мне здесь.")
 
 CATALOG_MESSAGE = ("Мы размещаем рекламу в торговых центрах: {places}. "
                    "Подскажите, какой город или формат интересует, — расскажу подробнее и назову цены.")
@@ -226,6 +241,8 @@ class Assistant:
         topic = topic or self.kb.matched_stop_topic(question)
         if topic:
             return Reply(ESCALATE, self.holding_message, 0.0, f"{R_STOP_TOPIC}:{topic}")
+        if _OFF_TOPIC_RE.search(from_translit(question)) and not _AD_TOPIC_RE.search(question):
+            return Reply(ANSWER, OFF_TOPIC_MESSAGE, 1.0, R_OFF_TOPIC)
         if _BILLBOARD_RE.search(question) and not self.kb._venues_in(question):
             street = "; ".join("{} ({}) — {} за {}{}".format(
                 re.sub(r" *\(.*?\)", "", r.placement.split(" — ")[0]), r.placement.split(" — ")[-1],
@@ -903,7 +920,9 @@ def parse_model_output(raw: str, *, for_delivery: bool = False) -> tuple[str, fl
         answer, confidence, needs_manager = _loose_fields(raw, answer)
     if match:
         try:
-            data = json.loads(match.group(0))
+            # GigaChat-Pro ставит в строку ответа настоящий перевод строки вместо экранированного.
+            # Строгий разбор отбрасывал такой ответ, и верная цена уходила менеджеру (экзамены 29.11).
+            data = json.loads(match.group(0), strict=False)
             value = data.get("answer", "")
             answer = value.strip() if isinstance(value, str) else ""  # null или словарь — клиенту не отдаём
             try:

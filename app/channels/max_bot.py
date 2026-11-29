@@ -39,7 +39,7 @@ from ..core.conversation import Conversation
 from ..core.pii import find_phone
 from ..placements_query import BOOKING_LABEL, manager_booking_url
 from ..services import Services
-from .flow import HOLDING_SENT, cut, process_client_message
+from .flow import HOLDING_SENT, cut, human_reason, process_client_message
 from .observation import collect_observed
 from .max_api import REQUEST_CONTACT, Buttons, MaxApi, MaxError
 from .telegram_business import (MEDIA_KINDS, MessageBuffer, build_candidates_message, build_summary,
@@ -870,8 +870,12 @@ class MaxBot:
                 answer = "На такое сообщение бот обычно не отвечает."
             elif reply.is_answer:
                 answer = reply.text
+            elif not reply.text or reply.text == services.assistant.holding_message:
+                answer = (f"В рабочем чате вопрос перешёл бы менеджеру: {human_reason(reply.reason or '')}. "
+                          f"Клиенту в авторежиме бот написал бы только «{services.assistant.holding_message}»")
             else:
-                answer = (reply.text + "\n\n" if reply.text else "") + "В рабочем чате вопрос перешёл бы менеджеру."
+                answer = (f"В рабочем чате вопрос перешёл бы менеджеру: {human_reason(reply.reason or '')}. "
+                          f"Клиент этот текст не увидит, это черновик в карточке менеджера:\n\n{reply.text}")
             await self.send(chat_id, "Тест · " + answer)
 
     async def register_manager(self, sender: dict, chat_id: int) -> None:

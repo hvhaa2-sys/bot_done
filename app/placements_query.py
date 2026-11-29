@@ -12,6 +12,7 @@ from datetime import date, datetime
 from urllib.parse import urlencode, urlsplit
 
 from .core.assistant import ANSWER, ESCALATE, Reply
+from .core.text import stem
 from .placements import Placements
 
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
@@ -33,6 +34,8 @@ ASK = re.compile(r"\b(?:свободен|свободна|свободно|св�
 FILLER = {"а", "здравствуйте", "добрый", "день", "подскажите", "пожалуйста", "ли", "в", "у", "нас", "вас",
           "на", "место", "места", "код", "по", "датам", "даты", "тц", "трц"}
 PROMPT = "На какие даты проверить"
+BOTH_PROMPT = "Какое рекламное место и на какие даты проверить"
+MAX_LISTED = 6
 
 
 def dates(text: str, today: date):
@@ -66,6 +69,7 @@ def place_words(text: str):
     text = re.sub(r"\bфуд[- ]?корт[ае]?\b", "фудкорт", text.casefold().replace("ё", "е"))
     text = re.sub(r"\b(?:видеоэкран|телевизор|экран)[ае]?\b", "экран", text)
     text = re.sub(r"\bатриум[ае]?\b", "атриум", text)
+    text = re.sub(r"\bсветов\w*\s+короб\w*", "лайтбокс", text)
     text = re.sub(r"\bвеер(?:е|а)?(?:\s+молл[еа]?)?\b", "веер", text)
     text = re.sub(r"\bномер\s*(?=\d)", "", text)
     return Counter(w for w in re.findall(r"[\w-]+", text) if w not in FILLER)
@@ -86,6 +90,51 @@ def resolve(text, places):
     if not matches and "экран" in words:
         matches = [p for p in places if p["medium"] == "screen" and words == place_words("экран " + p["venue"])]
     return matches[0] if len(matches) == 1 else None
+
+
+def label(place) -> str:
+    title = place["title"].removesuffix(" · " + place["code"])
+    return f"{title} ({place['code']})"
+
+
+def stems(text) -> Counter:
+    # «экраны», «лайтбоксы» и «экран» в названии места — одно слово
+    return Counter(stem(w) for w in place_words(text).elements())
+
+
+def fitting(text, places):
+    """Места, в названии которых есть все слова клиента: «экран в ВЕЕРе» → оба экрана ВЕЕР."""
+    words = stems(ASK.sub(" ", text))
+    if not words:
+        return []
+    return [p for p in places if any(not words - stems(name) for name in
+                                     (p["code"], p["title"], p["venue"] + " экран" * (p["medium"] == "screen")))]
+
+
+def remembered(conversation, places):
+    """Места календаря по ТЦ, формату и зоне, которые клиент назвал раньше.
+    None — клиент ТЦ не называл, пустой список — такого места в календаре нет."""
+    if conversation is None or not conversation.venue or conversation.multiple_venues:
+        return None
+    venue = stems(conversation.venue)
+    detail = stems(" ".join((conversation.format, conversation.place)))
+
+    def fits(place):
+        own = stems(place["venue"])
+        return bool(own) and not own - venue and not detail - stems(place["title"])
+    return [p for p in places if fits(p)]
+
+
+def choose_place(options, window) -> Reply:
+    listed = ""
+    if 0 < len(options) <= MAX_LISTED:
+        listed = " В календаре: " + "; ".join(map(label, options)) + "."
+    if window:
+        first, last, _ = window
+        return Reply(ANSWER, f"{PLACE_PROMPT} на {first:%d.%m.%Y} — {last:%d.%m.%Y}?{listed} "
+                     "Напишите код места или название ТЦ и носителя.", 1, "calendar_place")
+    return Reply(ANSWER, f"{BOTH_PROMPT}?{listed} Напишите код места или название ТЦ и носителя, "
+                 "дату начала и окончания.", 1, "calendar_place")
 
 
 BOOKING = re.compile(r"\b(?:забронируйте|забронировать|хочу\s+забронировать|поставьте\s+бронь\s+на|можно(?:\s+ли)?(?:\s+взять)?)\b")
@@ -118,16 +167,18 @@ async def manager_booking_url(services, question):
     return ""
 
 
-def calendar_reply(registry: Placements, question: str, history: list, now: datetime, assistant) -> Reply | None:
+def calendar_reply(registry: Placements, question: str, history: list, now: datetime, assistant,
+                   conversation=None) -> Reply | None:
     today = now.date()
     text = question.casefold().replace("ё", "е")
     previous = history[-1][1] if history else ""
     period_prompt = previous.startswith(PROMPT + " ")
     place_prompt = previous.startswith(PLACE_PROMPT + " на ")
+    both_prompt = previous.startswith(BOTH_PROMPT + "?")
     known = PREVIOUS.match(previous) if "Сверено с календарём " in previous else None
     intent = ASK.search(text)
     simple_request = re.match(r"можно(?:\s+ли)?\s+", text.strip())
-    if len(text) > 400 or not (intent or simple_request or period_prompt or place_prompt or known):
+    if len(text) > 400 or not (intent or simple_request or period_prompt or place_prompt or both_prompt or known):
         return None
     if assistant.kb.matched_stop_topic(question):
         return None
@@ -139,12 +190,12 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             if resolve(without_intro, registry.places()):
                 intent = simple_request
                 window = window[0], window[1], without_intro
-        if not intent and not (window or day or place_prompt):
+        if not intent and not (window or day or place_prompt or both_prompt):
             return None
         remaining = window[2] if window else text
         if day:
             remaining = ""
-        if not intent and not place_prompt and place_words(remaining) not in (Counter(), Counter({"а": 1})):
+        if not intent and not (place_prompt or both_prompt) and place_words(remaining) not in (Counter(), Counter({"а": 1})):
             return None
         places = registry.places()
         place = resolve(remaining, places)
@@ -157,6 +208,11 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             elif period_prompt:
                 title = previous[len(PROMPT)+1:].partition("?")[0]
                 place = next((p for p in places if p["title"] == title), None)
+        asked = intent or both_prompt
+        # «А свободно?» после разговора об одном месте: ТЦ и носитель клиент уже назвал.
+        options = remembered(conversation, places) if not place and only_dates and asked else None
+        if options and len(options) == 1:
+            place = options[0]
         if day and known:
             first_day, end_day = (datetime.strptime(v, "%d.%m.%Y").date() for v in known.groups()[1:])
             if (first_day.year, first_day.month) == (end_day.year, end_day.month):
@@ -168,12 +224,16 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
                 first, last = (datetime.strptime(v, "%d.%m.%Y").date() for v in requested.groups())
                 window = first, last, ""
         if not place:
-            if only_dates and window and intent:
+            if window:
                 first, last, _ = window
-                if first > last or first < today:
+                if asked and (first > last or first < today):
                     raise ValueError("Неверные даты")
-                return Reply(ANSWER, f"{PLACE_PROMPT} на {first:%d.%m.%Y} — {last:%d.%m.%Y}? "
-                             "Напишите код места или название ТЦ и носителя.", 1, "calendar_place")
+            if only_dates and asked and not day:
+                if options == []:
+                    return Reply(ESCALATE, assistant.holding_message, 0, "calendar_unlisted")
+                return choose_place(options or [], window)
+            if asked and not only_dates and (listed := fitting(remaining, places)) and len(listed) <= MAX_LISTED:
+                return choose_place(listed, window)
             if intent and ("можно" in intent[0] or window):
                 return Reply(ESCALATE, assistant.holding_message, 0, "calendar_ambiguous")
             return None

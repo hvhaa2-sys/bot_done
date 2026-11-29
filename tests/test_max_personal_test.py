@@ -79,3 +79,29 @@ def test_both_channels_provide_booking_button_only_to_manager(tmp_path, monkeypa
     assert "место свободно" in clients[-1]["text"] and "https://" not in repr(clients)
 
 
+
+def test_personal_test_asks_place_and_dates_and_says_what_client_sees(tmp_path, monkeypatch):
+    import json
+
+    services, bot, api = mx.env.__wrapped__(tmp_path)
+    mx.connect(bot)
+    calendar(services, tmp_path, monkeypatch)
+
+    def say(text):
+        mx.feed(bot, mx.message(text, mx.MANAGER, mx.MANAGER_CHAT))
+        return mx.to(api, mx.MANAGER_CHAT)[-1]["text"]
+
+    say("/test")
+    assert "Какое рекламное место и на какие даты проверить?" in say("а свободно ли место?")
+    assert "место свободно" in say(CODE + " на 17–19 декабря")
+    holding = say("Дадите скидку?")
+    assert "тема для менеджера" in holding and services.assistant.holding_message in holding
+
+    async def unsure(system, messages):
+        return json.dumps({"answer": "Ролик готовит рекламодатель.", "confidence": 1, "needs_manager": True},
+                          ensure_ascii=False)
+
+    monkeypatch.setattr(services.assistant.llm, "complete", unsure)
+    draft = say("Кто готовит ролик для экрана?")
+    assert "черновик в карточке менеджера" in draft and "Клиент этот текст не увидит" in draft
+    assert not any(m["chat_id"] != mx.MANAGER_CHAT for m in api.sent)
