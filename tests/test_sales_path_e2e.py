@@ -160,3 +160,16 @@ def test_short_december_in_followup(registry):
     first = ask(registry, "Медиа-куб в ВЕЕР свободен 01.12–14.12?")
     later = ask(registry, "а с 15 по 31 дек?", [("…", first.text)])
     assert later.reason == "placement_calendar" and "15.12.2026 — 31.12.2026" in later.text
+
+
+def test_new_period_after_take_it_replaces_booking_link(registry, monkeypatch):
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен с 1 по 14 декабря?")
+    lead = ask(registry, "Берём!", [("…", first.text)])
+    changed = ask(registry, "Ой, а можно с 5 по 20 декабря вместо этого?", [("Берём!", lead.text)])
+    assert changed.reason == "placement_calendar" and "05.12.2026 — 20.12.2026" in changed.text
+    final = ask(registry, "Да, так берём", [("…", changed.text)])
+    assert final.reason == "lead" and "05.12.2026 по 20.12.2026" in final.text
+    monkeypatch.setenv("PLACEMENT_REGISTRY_URL", "https://registry.test/placements")
+    services = SimpleNamespace(calendar_reader=registry, local_now=lambda: NOW)
+    url = asyncio.run(manager_booking_url(services, "Да, так берём", final.text))
+    assert "start=2026-12-05" in url and "end=2026-12-20" in url

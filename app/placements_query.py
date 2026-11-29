@@ -32,7 +32,8 @@ FILLER = {"а", "здравствуйте", "добрый", "день", "под�
           # «А сейчас?», «проверьте ещё раз», «ещё одно на эти же даты» (живые сценарии 29.11)
           "сейчас", "теперь", "еще", "раз", "снова", "заново", "проверьте", "проверить", "проверь", "одно", "эти", "те", "же",
           # Разговорные вставки: «ладно, у входа…», «ну а экран…», «хорошо, давайте…»
-          "ладно", "ну", "ок", "окей", "хорошо", "давайте", "тогда", "так", "вот", "скажите"}
+          "ладно", "ну", "ок", "окей", "хорошо", "давайте", "тогда", "так", "вот", "скажите",
+          "ой", "можно", "вместо", "этого", "это", "лучше"}
 # Перепроверка прошлого ответа календаря: тот же объект и период
 RECHECK = re.compile(r"^\s*(?:а\s+)?(?:сейчас|теперь|ещ[её]\s+раз)\b|\bпровер\w*\s+(?:ещ[её]\s+раз|снова|заново)"
                      r"|\bна\s+(?:эти|те)\s+же\s+даты", re.I)
@@ -201,7 +202,7 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
     place_prompt = previous.startswith(PLACE_PROMPT + " ")
     edge_prompt = EDGE_PROMPT.fullmatch(previous)
     both_prompt = previous.startswith(BOTH_PROMPT + "?")
-    known = PREVIOUS.match(previous) if "Сверено с календарём " in previous else None
+    known = PREVIOUS.match(previous) if "Сверено с календарём " in previous else LEAD.match(previous)
     # «На эти же даты» и «а сейчас?» могут ссылаться на ответ календаря пару реплик назад
     recent = next((a for _, a in reversed(history[-3:]) if "Сверено с календарём " in a), "") if history else ""
     recent_known = PREVIOUS.match(recent) if recent else None

@@ -89,7 +89,7 @@ _READY_MORE_RE = re.compile(r"\bзапускаем\b|\bсогласн[ыа]\b|н
 
 def accepts_offer(text: str) -> bool:
     """Короткое согласие без встречного вопроса, отрицания или новых условий."""
-    return bool(re.fullmatch(r"(?:да[, ]+|ок[, ]+)?(?:бер[её]м|беру)[!. ]*", text.strip(), re.I))
+    return bool(re.fullmatch(r"(?:да[, ]+|ок[, ]+)?(?:так\s+)?(?:бер[её]м|беру)[!. ]*", text.strip(), re.I))
 
 
 def is_ready_to_buy(text: str) -> bool:
