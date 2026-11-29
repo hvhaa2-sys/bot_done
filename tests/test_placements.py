@@ -211,7 +211,8 @@ def test_screen_navigation_manager_capacity_and_day_display(setup):
     admin, services = setup
     editor = login_editor(admin, "Пилот")
     page = editor.get("/placements", params={"view":"booking","venue":"ВЕЕР Молл","medium":"screen","month":"2026-12"})
-    assert 'value="ВР-Э2"' in page.text and 'value="ДП-Ф1"' not in page.text
+    navigation = page.text.split('Рекламное место<select name="code"', 1)[1].split("</select>", 1)[0]
+    assert 'value="ВР-Э2"' in navigation and 'value="ДП-Ф1"' not in navigation
     assert "Всего мест для роликов" in page.text
     assert editor.post("/placements/verify", data={**SCREEN_DATES,"capacity":0}).status_code == 400
     assert editor.post("/placements/verify", data={**SCREEN_DATES,"capacity":3}).status_code == 200
@@ -890,3 +891,25 @@ def test_paper_history_and_period_crossing_today(setup):
     reg.verify("ДП-Ф1", "2026-11-26", "2026-11-26", "Катя", TODAY)
     book("2026-11-18", "2026-11-26")
     assert [r["source"] for r in Placements(reg.path).entries("ДП-Ф1")] == ["paper", "registry"]
+
+
+def test_new_booking_selects_another_venue_and_checks_its_dates(setup):
+    admin, svc = setup
+    katya = login_editor(admin, "Катя")
+    page = katya.get("/placements", params={"view":"booking", "code":BOOK["code"]}).text
+    form = page.split('action="/placements/save">', 1)[1].split("</form>", 1)[0]
+    assert "Где бронируем" in form and '<optgroup label="ВЕЕР Молл">' in form
+    assert form.count('name="code"') == 1 and f'value="{BOOK["code"]}" selected' in form
+    code = "ВР-Э2"
+    svc.placements.verify(BOOK["code"], BOOK["start"], BOOK["end"], "Катя", TODAY)
+    data = {**BOOK, "code":code}
+    blocked = katya.post("/placements/save", data=data)
+    assert blocked.status_code == 409 and f'value="{code}" selected' in blocked.text
+    svc.placements.verify(code, BOOK["start"], BOOK["end"], "Катя", TODAY, 1)
+    saved = katya.post("/placements/save", data=data)
+    assert saved.status_code == 200 and "ВЕЕР Молл · экран в атриуме" in saved.text.split('class="reg-receipt"')[1].split("</section>")[0]
+    assert svc.placements.entries(BOOK["code"]) == []
+    booked, = svc.placements.entries(code)
+    edit = katya.get("/placements", params={"code":code, "edit":booked["id"]}).text
+    form = edit.split('action="/placements/save">', 1)[1].split("</form>", 1)[0]
+    assert 'type="hidden" name="code"' in form and "Где бронируем" not in form
