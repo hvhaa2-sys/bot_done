@@ -47,6 +47,9 @@ body:has(>main.reg-surface){background:#f5f7fa}
   box-shadow:inset 0 -2px currentColor
 }
 .reg-surface .reg-message{border-color:var(--action)}
+.reg-form label.paper-transfer{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
+.reg-form label.paper-transfer input{width:20px;height:20px;min-height:0;margin:0;flex:none;accent-color:var(--action)}
+.reg-form:has(select[name=kind] option:checked:not([value=booked])) .paper-transfer.on-confirmation{display:none}
 .reg-surface .rev-bar i{background:var(--action);height:8px}
 .reg-surface .rev-bar[aria-current=true],.reg-surface .rev-bar:hover{background:var(--action-soft)}
 

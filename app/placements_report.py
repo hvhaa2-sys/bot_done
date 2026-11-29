@@ -231,7 +231,7 @@ def csv_bytes(rows):
     writer = csv.writer(output, delimiter=";")
     writer.writerow(("ID записи", "ТЦ", "Носитель", "Код места", "Формат", "Кампания",
                      "Статус", "Начало", "Окончание включительно", "Дата подтверждения", "Кто внёс последнее изменение",
-                     "Менеджер продажи", "Стоимость продажи, ₽"))
+                     "Менеджер продажи", "Стоимость продажи, ₽", "Источник"))
     def text_cell(value):
         if isinstance(value, str) and (value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n"))):
             return "'" + value
@@ -242,7 +242,8 @@ def csv_bytes(rows):
         values = (row["id"], venue, row["title"].removeprefix(venue + " · "), row["code"], FORMATS[row["medium"]],
                   row["reference"], STATES[row["kind"]], date_ru(row["starts"]), date_ru(row["ends"]),
                   date_ru(row["confirmed_on"]) if row["confirmed_on"] else "", row["actor"],
-                  row["seller"], rubles(row["sale_kopecks"]))
+                  row["seller"], rubles(row["sale_kopecks"]),
+                  {"paper": "С бумажного листка", "registry": "Реестр"}.get(row["source"], ""))
         # Названия кампаний и площадок — текст, даже если их ввели со знаком формулы.
         writer.writerow([text_cell(value) for value in values])
     return output.getvalue().encode("utf-8-sig")

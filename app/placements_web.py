@@ -12,7 +12,7 @@ from fastapi import Form, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 from . import placements_dates, placements_report
-from .placements import FORMATS, FRESH_DAYS, STATES, RevisionConflict, UnverifiedMove, day_capacity, period, sale_details
+from .placements import FORMATS, FRESH_DAYS, STATES, RevisionConflict, UnverifiedMove, UnverifiedSale, day_capacity, period, sale_details
 from .placements_catalog import CATALOG_STYLE, catalog, catalog_filters, href, month_picker, photo_path
 
 from .placements_dates import date_fields
@@ -99,9 +99,10 @@ def options(items, selected):
 
 def booking_receipt(entry, code):
     a, b = (date.fromisoformat(entry[k]) for k in ("starts", "ends"))
+    source = " · С бумажного листка" if entry["source"] == "paper" else ""
     return (f'<section class="reg-receipt" role="status"><strong>Запись сохранена</strong>'
             f'<p>{e(entry["reference"])} · {e(code)} · {a:%d.%m.%Y} — {b:%d.%m.%Y}</p>'
-            f'{STATES[entry["kind"]]}</section>')
+            f'{STATES[entry["kind"]]}{source}</section>')
 
 
 def edit_fields(entry, reporting):
@@ -134,7 +135,8 @@ def review_edits(entry, draft, initial, reporting):
     return values, note
 
 
-def booking_form(code, search, values, *, reporting, edit=0, checked=False, quick=False, initial=None, reviewing=False):
+def booking_form(code, search, values, *, reporting, edit=0, checked=False, quick=False, initial=None, reviewing=False,
+                 confirming_hold=False):
     request_key = values.get("request_key") or secrets.token_urlsafe(24)
     selected_kind = values.get("kind", "hold")
     choice = "".join(f'<option value="{key}" {"selected" if key == selected_kind else ""}>{name}</option>'
@@ -148,13 +150,18 @@ def booking_form(code, search, values, *, reporting, edit=0, checked=False, quic
                      f'maxlength="32" placeholder="25 000,50" value="{price}"></label>')
     if quick and financial:
         financial = f'<details class="reserve-sale"><summary>Данные продажи</summary>{financial}</details>'
+    paper = ""
+    if not edit or confirming_hold:
+        paper = (f'<label class="paper-transfer{" on-confirmation" if edit else ""}">'
+                 f'<input type="checkbox" name="transfer" value="1"{" checked" if values.get("transfer") else ""}>'
+                 'Переношу запись с бумажного листка</label>')
     original = "".join(hidden("initial_" + k, v) for k, v in (initial or {}).items())
     button = "Подтвердить изменения" if reviewing else "Сохранить бронь" if quick else "Сохранить"
     return f'''<form class="reg-form" method="post" action="{ROOT}/save">{original}{hidden("code", code)}{hidden("search", search) if search else ""}{hidden("view", "reserve") if quick else ""}
                 {hidden('request_key', request_key) if not edit else ''}{hidden("from_picker", 1) if checked or quick or values.get("from_picker") else ""}{hidden('entry_id', edit)}{hidden('revision', values.get('revision', 0))}
                 <label>Кампания<input required maxlength="100" name="reference" value="{e(values.get('reference', ''))}"></label>
                 {date_fields(values.get('starts', ''), values.get('ends', ''))}
-                <label>Статус<select name="kind">{choice}</select></label>{financial}<div><button>{button}</button></div></form>'''
+                <label>Статус<select name="kind">{choice}</select></label>{financial}{paper}<div><button>{button}</button></div></form>'''
 
 
 def install(app, services, admin_page, stylesheet):
@@ -265,6 +272,10 @@ def install(app, services, admin_page, stylesheet):
             message = date_error
         if message:
             body += f'<p role="status" class="reg-message">{e(message)}</p>'
+        if needs_check and draft and draft["ends"] >= today.isoformat():
+            url = href(view="booking", code=code, start=max(today.isoformat(), draft["starts"]), end=draft["ends"], search=search)
+            body += (f'<p><a class="cat-link" href="{url}#capacity" target="_blank" rel="noopener">'
+                     'Сверить новые даты в отдельной вкладке</a></p>')
         if access_key:
             body += f'<p>Личный код для входа в календарь <code>{e(access_key)}</code></p>'
         if not is_report:
@@ -294,8 +305,11 @@ def install(app, services, admin_page, stylesheet):
                     return render(admin, body + "<p>Запись не найдена.</p></section>", 404)
                 body += booking_receipt(entry, code)
             else:
-                if draft is None and selected and not registry.free_slots(code, *selected, today):
-                    body += '<p role="status" class="reg-message">Доступность изменилась. Выберите другие даты.</p>'
+                if draft is None and selected:
+                    slots = registry.free_slots(code, *selected, today)
+                    if not slots:
+                        warning = str(UnverifiedSale(*selected)) if slots is None else "Доступность изменилась. Выберите другие даты."
+                        body += f'<p role="status" class="reg-message">{e(warning)}</p>'
                 values = draft if draft is not None else {"starts":start, "ends":end}
                 body += booking_form(code, search, values, reporting=reporting, quick=True)
             body += f'<a class="cat-link" href="{calendar_url}">Календарь места</a></section>'
@@ -364,24 +378,20 @@ def install(app, services, admin_page, stylesheet):
             note = ""
             if conflict:
                 values, note = review_edits(entry, draft, initial or {}, reporting)
-            if needs_check:
-                url = href(view="booking", code=code, start=max(today.isoformat(), values["starts"]),
-                           end=values["ends"], search=search)
-                note = (f'<p><a class="cat-link" href="{url}#capacity" target="_blank" rel="noopener">'
-                        'Сверить новые даты в отдельной вкладке</a></p>')
             baseline = edit_fields(entry, reporting) if entry else None
             if entry and draft and not conflict and initial:
                 baseline = initial
             form = booking_form(code, search, values, reporting=reporting, edit=edit, checked=selected,
-                                initial=baseline, reviewing=conflict)
+                                initial=baseline, reviewing=conflict, confirming_hold=entry is not None and entry["kind"] == "hold")
             body += f'''<details id="booking" class="card" open><summary>{'Изменить запись' if entry else 'Добавить размещение'}</summary>
                 {note}{form}</details>'''
             body += '<div class="card"><h2>Записи за месяц</h2>'
             visible = [r for r in entries if r["starts"][:7] <= month <= r["ends"][:7]]
             for r in visible:
                 link = ROOT + "?" + urlencode({"code": code, "month": month, "edit": r["id"], **({"search": search} if search else {})})
+                source = " · С бумажного листка" if r["source"] == "paper" else ""
                 body += (f'<div class="reg-record"><a href="{e(link)}">{e(r["reference"])}</a> '
-                         f'{r["starts"]} — {r["ends"]} · {STATES[r["kind"]]} <small>{e(r["actor"])}</small></div>')
+                         f'{r["starts"]} — {r["ends"]} · {STATES[r["kind"]]}{source} <small>{e(r["actor"])}</small></div>')
             body += ("" if visible else "<p>Записей за этот месяц пока нет.</p>") + "</div>"
             sample = next((r for r in visible if r["kind"] != "cancelled"), None)
             start = sample["starts"] if sample else max(first, today).isoformat()
@@ -526,8 +536,10 @@ def install(app, services, admin_page, stylesheet):
         sale = None
         view = "reserve" if form.get("view") == "reserve" and not entry_id else ""
         from_picker = view == "reserve" or form.get("from_picker") == "1"
+        transfer = form.get("transfer") == "1"
         request_key = str(form.get("request_key", ""))
-        draft = dict(reference=reference, kind=kind, starts=start, ends=end, revision=revision, request_key=request_key, from_picker=from_picker)
+        draft = dict(reference=reference, kind=kind, starts=start, ends=end, revision=revision,
+                     request_key=request_key, from_picker=from_picker, transfer=transfer)
         editable = ("reference", "starts", "ends", "kind") + (("seller", "price") if reporting else ())
         initial = {k: str(form["initial_" + k]) for k in editable if "initial_" + k in form}
         if "seller" in form or "price" in form:
@@ -542,12 +554,13 @@ def install(app, services, admin_page, stylesheet):
                 return show(request, code, start[:7], entry_id, message=str(exc), status=400, draft=draft, search=search, view=view, initial=initial)
         try:
             saved = registry.save(code, start, end, kind, reference, actor, entry_id, revision,
-                          today=services.local_now().date(), sale=sale, guest=guest, request_key=request_key, legacy_form=not request_key, from_picker=from_picker)
+                          today=services.local_now().date(), sale=sale, guest=guest, request_key=request_key,
+                          legacy_form=not request_key, from_picker=from_picker, transfer=transfer)
         except PermissionError as exc:
             return show(request, code, start[:7], entry_id, message=str(exc), status=403, search=search)
         except ValueError as exc:
             return show(request, code, start[:7], entry_id, message=str(exc), status=409, draft=draft, search=search, view=view,
-                        initial=initial, conflict=isinstance(exc, RevisionConflict), needs_check=isinstance(exc, UnverifiedMove))
+                        initial=initial, conflict=isinstance(exc, RevisionConflict), needs_check=isinstance(exc, (UnverifiedMove, UnverifiedSale)))
         return back(code, start[:7], saved=saved, search=search, view=view)
 
     @app.post(ROOT + "/verify")
