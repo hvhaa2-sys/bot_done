@@ -65,6 +65,8 @@ class Settings:
     admin_allowed_origins: str = ""
     gigachat_ca_bundle: str = ""  # путь к корневому CA Минцифры; пусто — проверка по GIGACHAT_VERIFY_SSL
 
+    placements_public_demo: bool = False
+
     @classmethod
     def load(cls) -> "Settings":
         _load_dotenv(ROOT / ".env")
@@ -107,6 +109,7 @@ class Settings:
             speech_enabled=_bool(env("SPEECH_ENABLED", "false")),
             speech_python=env("SPEECH_PYTHON", ""),
             admin_password_hash=env("ADMIN_PASSWORD_HASH", ""),
+            placements_public_demo=_bool(env("PLACEMENTS_PUBLIC_DEMO", "")),
             admin_allowed_origins=env("ADMIN_ALLOWED_ORIGINS", ""),
             gigachat_ca_bundle=env("GIGACHAT_CA_BUNDLE", ""),
         )

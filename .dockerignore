@@ -7,6 +7,8 @@
 !app/**/*.py
 !app/certs/
 !app/certs/*.pem
+!app/placement_photos/
+!app/placement_photos/*.jpg
 !app/static/
 !app/static/**
 !eval/
