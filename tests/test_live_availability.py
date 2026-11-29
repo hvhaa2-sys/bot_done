@@ -131,3 +131,21 @@ def test_free_question_with_unclear_place_lists_options(calendar):
     with_dates = ask(calendar, "экран в ВЕЕРе свободен с 1 по 7 декабря?")
     assert with_dates.text.startswith("Какое рекламное место проверить на 01.12.2026 — 07.12.2026?")
     assert ask(calendar, "свободна ли Катя?") is None
+
+
+@pytest.mark.parametrize(("period", "reason", "reply"), [
+    ("с 17 декабря", "missing_period_end", "до 19 декабря"),
+    ("до 19 декабря", "missing_period_start", "17.12.2026"),
+    ("на месяц с 17 декабря", "missing_period_end", "19 декабря"),
+])
+def test_open_period_requires_other_date(calendar, period, reason, reply):
+    q = f"ДП-Ф2 свободен {period}?"
+    prompt = ask(calendar, q)
+    assert prompt.is_answer and prompt.reason == reason and "ДП-Ф2" in prompt.text
+    assert "17.12.2026 — 19.12.2026" in ask(calendar, reply, [(q, prompt.text)]).text
+
+
+@pytest.mark.parametrize(("duration", "last"), [("на неделю", 7), ("на две недели", 14), ("на 3 дня", 3)])
+def test_inclusive_duration(calendar, duration, last):
+    calendar.verify("ДП-Ф2", "2026-12-01", "2026-12-16", "Тест", date(2026, 11, 29))
+    assert f"01.12.2026 — {last:02}.12.2026" in ask(calendar, f"ДП-Ф2 свободен {duration} с 1 декабря?").text

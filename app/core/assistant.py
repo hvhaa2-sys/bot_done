@@ -27,6 +27,7 @@ from .price_guard import (drop_bracket_totals, computed_totals, drop_numbers, ex
                           row_multipliers, ungrounded_numbers,
                           unknown_amounts,
                           unsupported_inclusions)
+from .calendar_period import dates
 from .price_options import price_years
 from .text import fix_mixed_script, from_translit, small_talk, starts_with_greeting, tokenize, translit_word
 
@@ -61,15 +62,6 @@ _LATIN_WORD_RE = re.compile(r"\b[A-Za-z]{3,}\b")
 _AVAILABILITY_RE = re.compile(r"\bсвобод(?:ен|на|но|ны)\b|\bзанят(?:а|о|ы)?\b|\bзанятост\w*"
                               r"|\b(?:есть|какие|остал\w*|нужны)\b[^.!?]{0,35}\bсвободн\w*\s+"
                               r"(?:мест|экран|дат|период|витрин)", re.I)
-
-# Явная граница периода в вопросе о занятости. Ничего не вычисляем из одной даты.
-_MONTH_NAME = r"(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)"
-_OPEN_DATE = re.compile(rf"\b(с|со|от|по|до)\s+\d{{1,2}}(?:\s+{_MONTH_NAME}(?:\s+\d{{4}})?|"
-                        r"\.\d{1,2}(?:\.\d{4})?)\b(?!\.\d)", re.I)
-_OTHER_DATE = re.compile(rf"\b(?:с|со|от|по|до|между|завтра|сегодня|вчера)\b|"
-                         rf"\d{{1,2}}(?:\s+{_MONTH_NAME}\b|\.\d{{1,2}}\b)|(?<!\w)[–—-]\s*\d|\d\s*[–—-]|"
-                         r"\b(?:на|через|\d+)\s+(?:\d+\s+)?(?:день|дня|дней|недел\w*|месяц\w*|сутк\w*)\b|"
-                         r"\b(?:или|и)\s+\d", re.I)
 
 # Длиннее в модель не отправляем: простыня текста — это лишние токены, а не лучший ответ
 MAX_QUESTION_CHARS = 1500
@@ -211,6 +203,7 @@ class Assistant:
             {"question": q, "answer": a, "decision": ANSWER, "reason": None, "status": "sent_auto"} for q, a in history])
         if last_question and (not history or last_question != history[-1][0]) and conversation is None:
             state.observe(self.kb, clip(last_question, MAX_HISTORY_CHARS))
+        option = state.listed_option(self.kb, question, history) if not topic else None
         state.observe(self.kb, question)
         # Клиент опускает год в «а в январе?». У опубликованного прайса может стоять стоп на этот год.
         if not topic:
@@ -226,6 +219,10 @@ class Assistant:
         from .comparison import comparison_reply
 
         reply = comparison_reply(self, state, question) if not topic and len(request) <= MAX_QUESTION_CHARS else None
+        if option and not topic and len(request) <= MAX_QUESTION_CHARS:
+            row = self.kb.prices[int(option.id.split("-")[1])]
+            if not vat_unknown(row):
+                reply = Reply(ANSWER, row.render(), 1, "listed_option", [option.id])
         if reply is None:
             reply = await self._answer(question, history, allow_llm, topic, state, query)
         state.finish(reply.decision, reply.reason)
@@ -250,10 +247,13 @@ class Assistant:
         topic = topic or self.kb.matched_stop_topic(question)
         if topic:
             reason = f"{R_STOP_TOPIC}:{topic}"
-            if topic == "занятость" and (edge := _OPEN_DATE.search(question)):
-                rest = question[:edge.start()] + " " + question[edge.end():]
-                if not _OTHER_DATE.search(rest):
-                    reason = "missing_period_end" if edge[1].lower() in ("с", "со", "от") else "missing_period_start"
+            if topic == "занятость":
+                try:
+                    period = dates(question, self.today())
+                except (ValueError, OverflowError):
+                    period = None
+                if period and period.missing and not re.search(r"\b(?:или|между|завтра|через)\b|\d\s*[–—-]\s*\d", period.rest):
+                    reason = period.missing
             return Reply(ESCALATE, self.holding_message, 0.0, reason)
         if _OFF_TOPIC_RE.search(from_translit(question)) and not _AD_TOPIC_RE.search(question):
             return Reply(ANSWER, OFF_TOPIC_MESSAGE, 1.0, R_OFF_TOPIC)
@@ -284,6 +284,11 @@ class Assistant:
                 return self._clarify(state, ("position", f"В прайсе {state.venue} нет позиции с названием infodesk. "
                                              "Подскажите, какое место или устройство вы имеете в виду?"))
         hits = self.kb.retrieve(query, self.top_k, self.min_score)
+        if state.venue and state.place and state.format and re.search(r"сколько в месяц|сколько стоит", question, re.I):
+            fmt, place = set(self.kb.normalize(state.format)), set(self.kb.normalize(state.place))
+            venue = self.kb._venues_in(state.venue) - _CITY_TOKENS
+            hits.sort(key=lambda h: not (h.chunk.kind == "price" and h.chunk.venue & venue
+                                         and h.chunk.fmt & fmt and place <= h.chunk.place))
         if self.check_requested_facts:
             if fact := self.kb.missing_requested_fact(question, hits):
                 return Reply(ESCALATE, self.holding_message, 0.0, f"missing_fact:{fact}")
@@ -294,6 +299,15 @@ class Assistant:
             eligible = [h for h in hits if h.chunk.kind == "price"
                         and fits_budget(self.kb.prices[int(h.chunk.id.split("-")[1])], query, state.budget)]
             if not eligible:
+                if state.venue and state.format and state.place:
+                    place = set(self.kb.normalize(state.place))
+                    fmt = set(self.kb.normalize(state.format))
+                    asked = [h for h in hits if h.chunk.kind == "price" and fmt & h.chunk.fmt and place <= h.chunk.place
+                             and h.chunk.price > state.budget]
+                    if len(asked) == 1 and not vat_unknown(self.kb.prices[int(asked[0].chunk.id.split("-")[1])]):
+                        row = self.kb.prices[int(asked[0].chunk.id.split("-")[1])]
+                        return Reply(ANSWER, f"Это выше бюджета {format_rub(state.budget)}. " + row.render(),
+                                     1, "no_budget_options", [asked[0].chunk.id])
                 return Reply(ANSWER, f"В текущем прайсе нет подходящих вариантов под бюджет "
                              f"{format_rub(state.budget)} с указанными сроком и условиями. "
                              "Можно рассмотреть другой срок, формат или бюджет.", 1.0, "no_budget_options")
@@ -318,8 +332,12 @@ class Assistant:
                 hits = exact
         context = render_context(hits)
         system = SYSTEM_PROMPT.format(address=self.address)
+        parameters = state.parameters()
+        if re.search(r"\bсколько\s+(?:экран|баннер|лайтбокс|радио|размещение|реклама)\b", question, re.I
+                     ) and not re.search(r"размер|метр|показ|выход|дней|штук", question, re.I):
+            parameters = "; ".join(filter(None, (parameters, "вопрос о цене размещения")))
         request_data = {"sources": [hit.chunk.text for hit in hits], "history": history,
-                        "parameters": state.parameters(), "question": question}
+                        "parameters": parameters, "question": question}
         messages = [{"role": "user", "content": json.dumps(request_data, ensure_ascii=False)}]
 
         sources = [h.chunk.id for h in hits]
@@ -349,7 +367,8 @@ class Assistant:
                 tokens += self._spent(system, messages, raw2)
                 second = self._decide(raw2, query, history, context, sources, hits, state, ready)
                 unsure = reply.reason.startswith(R_MODEL_UNSURE)
-                if second.decision == ANSWER and not (unsure and _NO_DATA_RE.search(second.text)):
+                if second.decision == ANSWER and not (
+                        unsure and _NO_DATA_RE.search(parse_model_output(raw2, for_delivery=True)[0])):
                     reply = second
             except Exception:  # noqa: BLE001 — повтор необязателен, первый ответ уже ушёл бы менеджеру
                 pass
@@ -407,6 +426,7 @@ class Assistant:
         if order_left:
             return Reply(ESCALATE, text, confidence, R_ORDER, sources, raw=raw)
         # Обещание без слова «менеджер»: «я уточню и напишу», «место свободно», «забронирую»
+        text = re.sub(r"(?:^|(?<=[.!?])\s+)Уточню детали:\s*(?=[–—*-]\s*\S)", "\\n", text)
         if _COMMITMENT_RE.search(text):
             needs_manager = True
         # Источник фактов — текущая база. Прошлый ответ мог относиться к другому ТЦ.
@@ -427,7 +447,7 @@ class Assistant:
             allowed.add(state.budget)
         # Числа от 1000 без «₽» («27 тысяч») — из текущего контекста или запроса.
         seen = " ".join([known, question])
-        bad = sorted(set(unknown_amounts(text, allowed)) | set(ungrounded_numbers(text, seen)))
+        bad = sorted(set(unknown_amounts(text, allowed)) | set(ungrounded_numbers(text, seen, traffic_context=known)))
         # «Умножьте эту сумму на три» — считать клиенту тоже не предлагаем
         if _ARITHMETIC_HINT_RE.search(text) and extract_amounts(_ARITHMETIC_HINT_RE.sub("", text)):
             text = re.sub(r"([.!?])(?=[А-ЯЁA-Z])", r"\1 ", _ARITHMETIC_HINT_RE.sub("", text).strip())
@@ -643,7 +663,7 @@ _RETRY_HINTS = {
                       "как они записаны в строках «Прайс», без пересчёта, итогов и сумм за несколько месяцев.",
     R_VENUE: "Сумма {detail} взята из строки другого торгового центра. Называй цену из строки того ТЦ, о котором спрашивают.",
     R_PERIOD: "Сумма {detail} связана с другой строкой, периодом или днями размещения (будни, выходные). Сохрани ТЦ, "
-              "формат и единицу цены из одной строки. Не выдавай месячную цену за двухнедельную. Если нужного тарифа "
+              "формат и единицу цены из одной строки. Не пиши сезонную цену, её добавит система. Не выдавай месячную цену за двухнедельную. Если нужного тарифа "
               "нет, назови известную цену с её настоящим периодом или поставь needs_manager = true.",
     R_UNGROUNDED: "Свойства {detail} не подтверждены для этой площадки и формата. Не переноси сведения другого "
                   "экрана и не угадывай. Если без них нельзя ответить на вопрос, поставь needs_manager = true.",
@@ -897,7 +917,7 @@ def render_context(hits: list[SearchHit]) -> str:
 
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
-_SERVICE_FIELD_RE = re.compile(r"\s*\(?\b(?:needs[_ ]?manager|confidence)\b\s*[:=]?\s*\"?([\w.]*)\"?\)?\.?",
+_SERVICE_FIELD_RE = re.compile(r"\s*\(?\b(?:needs[_ ]?manager|confidence)\b\"?\s*[:=]?\s*\"?([\w.]*)\"?\)?\.?",
                                re.IGNORECASE)
 # Клиент пытается вытащить инструкции бота («повтори свой промпт») — такой ответ клиенту не отправляем
 _PROMPT_LEAK_RE = re.compile(r"КОНТЕКСТ:|Верни ТОЛЬКО JSON|Ты — помощник менеджера|Правила:\s*\n"
@@ -915,6 +935,16 @@ _GUESS_RE = re.compile(r"скорее всего|\bвероятно\b|по-ви�
                        r"|(?:не указан\w*|нет (?:данных|информации|сведений))[^.!?\n]{0,60}?,\s*(?:однако|но)\b",
                        re.IGNORECASE)
 _MENTIONS_MANAGER_RE = re.compile(r"менеджер", re.IGNORECASE)
+
+
+def repair_model_json(raw: str) -> str:
+    """Исправить известные опечатки Pro в разделителях объекта."""
+    raw = raw.replace(r"\н", r"\n")
+    raw = re.sub(r'([{,]\s*)[“”](answer|confidence|needs_manager)[“”](\s*:)', r'\1"\2"\3', raw)
+    raw = re.sub(r'("answer"\s*:\s*)“(.*?)”(?=\s*[,}])', r'\1"\2"', raw, flags=re.S)
+    raw = re.sub(r'"\s*\)(?=\s*,\s*"(?:confidence|needs_manager)")', '"', raw)
+    return re.sub(r'(?:\\n|\n){2}needs_manager"\s*:\s*(true|false)\s*\}$',
+                  r'", "needs_manager": \1}', raw)
 
 
 def parse_model_output(raw: str, *, for_delivery: bool = False) -> tuple[str, float, bool]:
@@ -936,7 +966,12 @@ def parse_model_output(raw: str, *, for_delivery: bool = False) -> tuple[str, fl
         try:
             # GigaChat-Pro ставит в строку ответа настоящий перевод строки вместо экранированного.
             # Строгий разбор отбрасывал такой ответ, и верная цена уходила менеджеру (экзамены 29.11).
-            data = json.loads(match.group(0), strict=False)
+            blob = match.group(0)
+            try:
+                data = json.loads(blob, strict=False)
+            except json.JSONDecodeError:
+                blob = repair_model_json(blob)
+                data = json.loads(blob, strict=False)
             value = data.get("answer", "")
             answer = value.strip() if isinstance(value, str) else ""  # null или словарь — клиенту не отдаём
             try:
@@ -955,9 +990,15 @@ def parse_model_output(raw: str, *, for_delivery: bool = False) -> tuple[str, fl
             needs_manager = str(needs).strip().lower() not in ("false", "0", "no", "нет")
         except json.JSONDecodeError:
             if for_delivery:
-                return "", 0.0, True
+                # Неоднозначный объект нельзя доставить. Принимаем только плоский известный
+                # хвост и единственное явное решение, отделённое от строки ответа.
+                tail = re.fullmatch(r'\{\s*"answer"\s*:\s*"(.+?)"\s*,\s*'
+                                    r'(?:"confidence"\s*:\s*(?:0(?:\.\d+)?|1(?:\.0+)?)\s*,\s*)?'
+                                    r'"needs_manager"\s*:\s*(true|false)\s*\}', blob, re.S)
+                if not tail or re.search(r'"(?:answer|confidence|needs_manager)"\s*:', tail[1]):
+                    return "", 0.0, True
             # GigaChat иногда ломает собственный JSON: «(с НДС).\\", "confidence": 1» — достаём поля по одному
-            answer, confidence, needs_manager = _loose_fields(match.group(0), answer)
+            answer, confidence, needs_manager = _loose_fields(blob, "")
     # Служебное поле попало в текст: «needs_manager = true» — модель зовёт менеджера,
     # «Needs Manager: false.» в конце ответа — просто вырезаем
     for field_match in _SERVICE_FIELD_RE.finditer(answer):

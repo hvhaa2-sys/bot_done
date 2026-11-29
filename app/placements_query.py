@@ -7,25 +7,19 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from datetime import date, datetime
+from datetime import datetime
 
 from urllib.parse import urlencode, urlsplit
 
 from .core.assistant import ANSWER, ESCALATE, Reply
 from .core.text import stem
+from .core.calendar_period import Period, dates
 from .placements import Placements
 
-MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
-MONTH = "(?:" + "|".join(MONTHS) + ")"
-SPAN = re.compile(rf"(?<!\w)(?:с\s+)?(\d{{1,2}})(?:\s+({MONTH}))?\s*(?:по|[–—-])\s*"
-                  rf"(\d{{1,2}})\s+({MONTH})(?:\s+(\d{{4}}))?\b")
-NUMERIC = re.compile(r"(?<!\w)(?:с\s+)?(\d{1,2})\.(\d{1,2})\.(\d{4})\s*(?:по|–|—|-)\s*"
-                     r"(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)")
-SINGLE = re.compile(rf"(?<![\w.])(?:на\s+)?(\d{{1,2}})\s+({MONTH})(?:\s+(\d{{4}}))?\b")
-SHORT_SPAN = re.compile(r"(?<![\w.])(?:с\s+)?(\d{1,2})\s*[–—-]\s*(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?(?![\d.])")
 DAY_ONLY = re.compile(r"(?:а\s+)?(?:на\s+)?(\d{1,2})[-‑]?(?:е|ое|го)[ ?!.]*")
 PERIOD_TEXT = r"(\d{2}\.\d{2}\.\d{4}) — (\d{2}\.\d{2}\.\d{4})"
 PREVIOUS = re.compile(r"^(.+?), " + PERIOD_TEXT + r":")
+EDGE_PROMPT = re.compile(r"^(До какого|С какого) числа проверить (.+) (?:с|до) (\d{2}\.\d{2}\.\d{4})\?$")
 PLACE_PROMPT = "Какое рекламное место проверить"
 ASK = re.compile(r"\b(?:свободен|свободна|свободно|свободны|занят|занята|занято|заняты|занятость|"
                  r"(?:еще\s+)?можно\s+(?:ли\s+)?взять|"
@@ -36,33 +30,6 @@ FILLER = {"а", "здравствуйте", "добрый", "день", "под�
 PROMPT = "На какие даты проверить"
 BOTH_PROMPT = "Какое рекламное место и на какие даты проверить"
 MAX_LISTED = 6
-
-
-def dates(text: str, today: date):
-    match = NUMERIC.search(text)
-    if match:
-        d1, m1, y1, d2, m2, y2 = map(int, match.groups())
-    elif match := SHORT_SPAN.search(text):
-        start, end, month, year = match.groups()
-        d1, d2, m1 = int(start), int(end), int(month)
-        m2 = m1
-        y1 = y2 = int(year) if year else today.year + int(m1 < today.month)
-    elif match := SPAN.search(text):
-        start, month1, end, month2, year = match.groups()
-        d1, d2 = int(start), int(end)
-        m1, m2 = MONTHS.index(month1 or month2) + 1, MONTHS.index(month2) + 1
-        y2 = int(year or today.year)
-        if not year and m2 < today.month:
-            y2 += 1
-        y1 = y2 - int(m1 > m2)
-    elif match := SINGLE.search(text):
-        day, month, year = match.groups()
-        m1 = m2 = MONTHS.index(month) + 1
-        d1 = d2 = int(day)
-        y1 = y2 = int(year) if year else today.year + int(m1 < today.month)
-    else:
-        return None
-    return date(y1, m1, d1), date(y2, m2, d2), text[:match.start()] + " " + text[match.end():]
 
 
 def place_words(text: str):
@@ -131,7 +98,9 @@ def choose_place(options, window) -> Reply:
         listed = " В календаре: " + "; ".join(map(label, options)) + "."
     if window:
         first, last, _ = window
-        return Reply(ANSWER, f"{PLACE_PROMPT} на {first:%d.%m.%Y} — {last:%d.%m.%Y}?{listed} "
+        span = (f"на {first:%d.%m.%Y} — {last:%d.%m.%Y}" if first and last else
+                f"с {first:%d.%m.%Y}" if first else f"до {last:%d.%m.%Y}")
+        return Reply(ANSWER, f"{PLACE_PROMPT} {span}?{listed} "
                      "Напишите код места или название ТЦ и носителя.", 1, "calendar_place")
     return Reply(ANSWER, f"{BOTH_PROMPT}?{listed} Напишите код места или название ТЦ и носителя, "
                  "дату начала и окончания.", 1, "calendar_place")
@@ -157,7 +126,7 @@ async def manager_booking_url(services, question):
         if not window:
             return ""
         first, last, rest = window
-        if first < today or first > last or (last-first).days > 365:
+        if not first or not last or first < today or first > last or (last-first).days > 365:
             return ""
         place = resolve(BOOKING.sub(" ", ASK.sub(" ", rest)), await asyncio.to_thread(services.calendar_reader.places))
         if place:
@@ -173,12 +142,13 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
     text = question.casefold().replace("ё", "е")
     previous = history[-1][1] if history else ""
     period_prompt = previous.startswith(PROMPT + " ")
-    place_prompt = previous.startswith(PLACE_PROMPT + " на ")
+    place_prompt = previous.startswith(PLACE_PROMPT + " ")
+    edge_prompt = EDGE_PROMPT.fullmatch(previous)
     both_prompt = previous.startswith(BOTH_PROMPT + "?")
     known = PREVIOUS.match(previous) if "Сверено с календарём " in previous else None
     intent = ASK.search(text)
     simple_request = re.match(r"можно(?:\s+ли)?\s+", text.strip())
-    if len(text) > 400 or not (intent or simple_request or period_prompt or place_prompt or both_prompt or known):
+    if len(text) > 400 or not (intent or simple_request or period_prompt or edge_prompt or place_prompt or both_prompt or known):
         return None
     if assistant.kb.matched_stop_topic(question):
         return None
@@ -189,7 +159,7 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             without_intro = re.sub(r"^\s*можно(?:\s+ли)?\s+", "", window[2], count=1)
             if resolve(without_intro, registry.places()):
                 intent = simple_request
-                window = window[0], window[1], without_intro
+                window = Period(window.first, window.last, without_intro)
         if not intent and not (window or day or place_prompt or both_prompt):
             return None
         remaining = window[2] if window else text
@@ -205,6 +175,13 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
         if not place and only_dates:
             if known:
                 place = next((p for p in places if p["title"] == known[1]), None)
+            elif edge_prompt and window:
+                place = next((p for p in places if label(p) == edge_prompt[2]), None)
+                bound = datetime.strptime(edge_prompt[3], "%d.%m.%Y").date()
+                if edge_prompt[1] == "До какого" and window.last and window.first in (None, window.last):
+                    window = Period(bound, window.last, "")
+                elif edge_prompt[1] == "С какого" and window.first and window.last in (None, window.first):
+                    window = Period(window.first, bound, "")
             elif period_prompt:
                 title = previous[len(PROMPT)+1:].partition("?")[0]
                 place = next((p for p in places if p["title"] == title), None)
@@ -217,16 +194,13 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             first_day, end_day = (datetime.strptime(v, "%d.%m.%Y").date() for v in known.groups()[1:])
             if (first_day.year, first_day.month) == (end_day.year, end_day.month):
                 date_only = first_day.replace(day=int(day[1]))
-                window = date_only, date_only, ""
+                window = Period(date_only, date_only, "")
         if place_prompt and place and window is None and not day:
-            requested = re.search(PERIOD_TEXT, previous)
-            if requested:
-                first, last = (datetime.strptime(v, "%d.%m.%Y").date() for v in requested.groups())
-                window = first, last, ""
+            window = dates(previous[len(PLACE_PROMPT):].partition("?")[0], today)
         if not place:
             if window:
                 first, last, _ = window
-                if asked and (first > last or first < today):
+                if asked and ((first and first < today) or (last and last < today) or (first and last and first > last)):
                     raise ValueError("Неверные даты")
             if only_dates and asked and not day:
                 if options == []:
@@ -241,6 +215,10 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
         if window is None:
             return Reply(ANSWER, f"{PROMPT} {title}? Напишите дату начала и окончания.", 1, "calendar_period")
         first, last, _ = window
+        if first is None:
+            return Reply(ANSWER, f"С какого числа проверить {label(place)} до {last:%d.%m.%Y}?", 1, "missing_period_start")
+        if last is None:
+            return Reply(ANSWER, f"До какого числа проверить {label(place)} с {first:%d.%m.%Y}?", 1, "missing_period_end")
         free, alternative = registry.period_options(code, first, last, today)
     except (ValueError, OverflowError):
         return Reply(ESCALATE, assistant.holding_message, 0, "calendar_dates")

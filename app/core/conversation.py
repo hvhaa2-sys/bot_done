@@ -399,7 +399,7 @@ class Conversation:
             self.budget_ambiguous = budget.ambiguous or (self.budget_ambiguous and budget.total is None)
             if self.pending == "budget" and not budget.ambiguous and budget.total is not None:
                 self.pending = ""
-        if _NOT_TENANT_RE.search(text) or re.search(r"внешн\w* рекламодател", text):
+        if _NOT_TENANT_RE.search(text) or re.search(r"внешн\w* рекламодател|\bдля внешних\b", text):
             self.client_type = "внешние рекламодатели"
         elif not self.multiple_venues and re.search(r"\bарендатор", positive):
             self.client_type = "мы арендаторы"
@@ -411,6 +411,7 @@ class Conversation:
         elif not (venues or _OTHER_VENUES.search(text) or formats or places or position or period or season or budget or new_city
                   or _REFERS.search(text) or _BUSINESS.search(text) or _SELECTION.search(text)
                   or self.pending or comparing or _NOT_TENANT_RE.search(text)
+                  or (self.venue and re.search(r"несколько размещений|\bразмещения понравились", text))
                   or kb.matched_stop_topic(text)) and len(_WORDS.findall(plain)) > 2:
             # «Спасибо, хорошего дня» — не новая тема: вежливые слова не считаем
             self.__dict__.update(Conversation().__dict__)
@@ -426,6 +427,30 @@ class Conversation:
             items = list(self.placements)
             items[target] = current
             self.placements = tuple(items) if not self.multiple_venues and items[0] != items[1] else ()
+
+    def listed_option(self, kb, question, history):
+        """Порядок вариантов берём из последнего ответа, сведения о позиции — из актуального прайса."""
+        match = _ORDINAL.search(question)
+        if not match or not history or not self.venue or not self.format:
+            return None
+        details = re.sub(r"[^а-яё ]", " ", _ORDINAL.sub("", question.lower())).split()
+        factual = {"а", "и", "где", "именно", "висит", "находится", "расположен", "на", "сколько", "стоит",
+                   "какой", "срок", "дней", "раз", "в", "день", "показывают", "ролик", "показов", "какая", "цена"}
+        if not set(details) <= factual:
+            return None
+        from .price_guard import extract_amounts
+
+        previous = re.sub(r"\([^()]*\)", "", history[-1][1])
+        amounts = list(dict.fromkeys(extract_amounts(previous)))
+        index = {"первый": 0, "второй": 1, "третий": 2, "последний": -1}[match[0].lower().split()[0]]
+        if len(amounts) < 2 or index >= len(amounts):
+            return None
+        venue = kb._venues_in(self.venue) - _CITY_TOKENS
+        fmt = set(kb.normalize(self.format))
+        matches = [c for c in kb.chunks if c.kind == "price" and c.price == amounts[index]
+                   and c.venue & venue and c.fmt & fmt
+                   and ("для арендаторов" not in c.title.lower() or self.client_type == "мы арендаторы")]
+        return matches[0] if len(matches) == 1 else None
 
     def query(self, question: str) -> str:
         fields = (self.venue, self.city, self.format, self.place, self.period, self.client_type, self.intent)
