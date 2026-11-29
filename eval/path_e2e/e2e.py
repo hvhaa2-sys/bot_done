@@ -79,7 +79,7 @@ class Reader:
 
 
 # ---------- бот ----------
-def bot_services(tag):
+def bot_services(tag, runner):
     folder = WORK / "bots" / tag
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
@@ -91,7 +91,7 @@ def bot_services(tag):
     services = Services(settings)
     services.local_now = lambda: NOW
     services.auto_allowed = lambda: True
-    asyncio.run(services.update_settings({"merge_seconds": "0"}))
+    runner.run(services.update_settings({"merge_seconds": "0"}))
     return services
 
 
@@ -140,9 +140,10 @@ def urls_of(entry, channel):
 
 
 class Run:
-    def __init__(self, name, channel, mode, reg_db):
+    def __init__(self, name, channel, mode, reg_db, runner):
+        self.runner = runner
         self.name, self.channel, self.reg_db = name, channel, reg_db
-        self.s = bot_services(name)
+        self.s = bot_services(name, runner)
         self.s.calendar_reader = Reader(reg_db)
         self.last_card = ""
         self.last_dialog = None
@@ -174,10 +175,10 @@ class Run:
 
     # --- транспорт ---
     def feed(self, update):
-        asyncio.run(self.bot.handle(update))
+        self.runner.run(self.bot.handle(update))
 
     def tg_feed(self, payload):
-        asyncio.run(self.dp.feed_update(self.tg, Update.model_validate({"update_id": next(SEQ), **payload},
+        self.runner.run(self.dp.feed_update(self.tg, Update.model_validate({"update_id": next(SEQ), **payload},
                                                                         context={"bot": self.tg})))
 
     @staticmethod
@@ -577,7 +578,7 @@ def baseline():
     return base
 
 
-def main():
+def main(runner):
     shutil.rmtree(WORK / "regkb", ignore_errors=True)
     shutil.copytree(KB_DIR, WORK / "regkb")
     base = baseline()
@@ -590,8 +591,8 @@ def main():
         out(kind="scenario", id=sid, title=title, channel=channel, mode=mode)
         try:
             channels = channel.split("+")
-            run = Run(sid, channels[0], mode, reg_db)
-            run2 = Run(sid + "-2", channels[1], mode, reg_db) if len(channels) > 1 else None
+            run = Run(sid, channels[0], mode, reg_db, runner)
+            run2 = Run(sid + "-2", channels[1], mode, reg_db, runner) if len(channels) > 1 else None
         except Exception:
             out(kind="error", id=sid, error=traceback.format_exc()[-1500:])
             continue
@@ -620,8 +621,16 @@ def main():
             totals["ok" if passed else "fail"] += 1
             out(kind="step", id=sid, n=n, type=kind, input=payload, result=result, seconds=round(time.time() - started, 1),
                 checks=[{"name": name, "ok": ok, "detail": detail} for name, ok, detail in checks], passed=passed)
+        for session in (run, run2):
+            if session:
+                runner.run(session.s.wait_background())
+                runner.run(session.s.llm.close())
+                if session.channel == "telegram":
+                    runner.run(session.tg.session.close())
+                session.s.db.conn.close()
     out(kind="summary", **totals)
 
 
 if __name__ == "__main__":
-    main()
+    with asyncio.Runner() as runner:
+        main(runner)
