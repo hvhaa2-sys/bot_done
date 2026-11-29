@@ -37,6 +37,7 @@ FILLER = {"а", "здравствуйте", "добрый", "день", "под�
 # Перепроверка прошлого ответа календаря: тот же объект и период
 RECHECK = re.compile(r"^\s*(?:а\s+)?(?:сейчас|теперь|ещ[её]\s+раз)\b|\bпровер\w*\s+(?:ещ[её]\s+раз|снова|заново)"
                      r"|\bна\s+(?:эти|те)\s+же\s+даты", re.I)
+SAME_MEDIUM = {"второй", "ролик", "туда", "сюда", "влезет", "поместится", "войдет", "есть", "найдется"}
 DAY_OF_MONTH = re.compile(r"\s*(?:до|по)?\s*(\d{1,2})(?:[-‑]?(?:е|ое|го))?\s*(?:числа)?[ ?!.]*", re.I)
 LEAD = re.compile(r"Для оформления размещения «(.+?)» с (\d{2}\.\d{2}\.\d{4}) по (\d{2}\.\d{2}\.\d{4})")
 PROMPT = "На какие даты проверить"
@@ -228,6 +229,8 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
     try:
         window = dates(text, today)
         recheck = RECHECK.search(text) if recent_known else None
+        if recheck and not intent and re.search(r"\b(?:сколько|стоит|стоимость|цена|цену|цене)\b", text):
+            return None
         if recheck and window is None:
             known_first, known_last = (datetime.strptime(v, "%d.%m.%Y").date() for v in recent_known.groups()[1:])
             window = Period(known_first, known_last, text)
@@ -263,6 +266,8 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
         # Даты предложенного свободного окна в конце ответа не меняют контекст.
         subject = " ".join(place_words(ASK.sub(" ", remaining)).elements())
         only_dates = subject in ("", "он", "оно", "этот вариант")
+        if recent_known and RECHECK.search(text) and set(subject.split()) <= SAME_MEDIUM:
+            only_dates = True
         screen_ref = bool(SCREEN_REF.fullmatch(subject))
         asked = intent or both_prompt or sales_prompt
         options = remembered(conversation, places) if not place and (only_dates or screen_ref) and asked else None

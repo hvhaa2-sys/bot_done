@@ -179,3 +179,11 @@ def test_new_period_after_take_it_replaces_booking_link(registry, monkeypatch):
 def test_box_after_change_of_mind(registry, intro):
     reply = ask(registry, f"{intro}, короб №1 в ДЕПО свободен с 1 по 7 декабря?")
     assert reply.reason == "placement_calendar" and "ДП-СКБ1-А" in reply.text
+
+
+def test_second_clip_rechecks_calendar_but_price_question_does_not(registry):
+    first = ask(registry, "Медиа-куб в ВЕЕР свободен с 1 по 14 декабря?")
+    history = [("…", first.text), ("Берём", "Менеджер свяжется с вами.")]
+    reply = ask(registry, "А второй ролик туда же на эти же даты влезет?", history)
+    assert reply.reason == "placement_calendar" and "ВМ-V3-А" in reply.text and "01.12.2026 — 14.12.2026" in reply.text
+    assert ask(registry, "а сколько на эти же даты?", history) is None
