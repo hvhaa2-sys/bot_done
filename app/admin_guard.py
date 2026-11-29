@@ -4,6 +4,7 @@ from __future__ import annotations
 import secrets
 from urllib.parse import urlsplit
 
+from .placements_web import COOKIE, ROOT as PLACEMENTS, WRITES
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -22,8 +23,9 @@ def origin(value):
 
 
 class AdminGuard:
-    def __init__(self, app, token, allowed_origins="", max_body=MAX_BODY):
+    def __init__(self, app, token, allowed_origins="", max_body=MAX_BODY, placement_editor=None):
         self.app, self.token, self.max_body = app, token, max_body
+        self.placement_editor = placement_editor
         self.allowed = {origin(v.strip()) for v in allowed_origins.split(",") if v.strip()}
         if None in self.allowed:
             raise ValueError("ADMIN_ALLOWED_ORIGINS: нужен полный http(s) адрес")
@@ -35,7 +37,9 @@ class AdminGuard:
         unsafe = request.method not in ("GET", "HEAD", "OPTIONS")
         webhook = request.url.path == "/max/webhook"
         if unsafe and not webhook:
-            if request.url.path != "/login" and not secrets.compare_digest(
+            editor = (request.url.path in WRITES and self.placement_editor
+                      and self.placement_editor(request.cookies.get(COOKIE, "")))
+            if request.url.path not in ("/login", PLACEMENTS + "/login") and not editor and not secrets.compare_digest(
                 request.cookies.get("admin_token", "").encode(), self.token.encode()
             ):
                 return await JSONResponse({"detail": "Нужен вход в админку"}, 401)(scope, receive, send)

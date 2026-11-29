@@ -1,0 +1,26 @@
+.range-field{min-width:0}.range-field [hidden],.range-ready .range-submit,.range-ready ~ .range-caption{display:none!important}
+.range-field .range-trigger{display:flex;align-items:center;justify-content:space-between;gap:14px;width:100%;min-height:44px;
+ margin:0;padding:8px 12px;border:1px solid var(--line-strong,#9ca6a1);border-radius:5px;background:var(--card,#fff);
+ color:var(--text,#182420);text-align:left;font:inherit;cursor:pointer}
+.range-trigger::after{content:'▾';font-size:13px}.cat-tools .range-field{min-width:min(225px,100%)}
+.range-dialog{box-sizing:border-box;width:min(382px,calc(100% - 16px));max-height:calc(100dvh - 16px);overflow:auto;
+ padding:16px;border:1px solid #c8ceca;border-radius:13px;background:#fff;color:#17221e;
+ box-shadow:0 12px 48px #15251c30;font:16px/1.35 system-ui,sans-serif}
+.range-dialog::backdrop{background:#16281e66}
+.range-dialog .range-head,.range-dialog .range-nav,.range-dialog .range-shortcuts{display:flex;align-items:center;gap:4px}
+.range-dialog .range-head{justify-content:space-between}.range-dialog h2{margin:0;font-size:21px;line-height:1.2}
+.range-dialog .range-hint{margin:1px 0 12px;color:#46564e;font-size:14px;min-height:1.4em}
+.range-dialog button,.range-dialog select{box-sizing:border-box;min-height:44px;margin:0;padding:4px 6px;border:1px solid transparent;
+ border-radius:6px;background:#fff;color:#17221e;font:inherit;line-height:1.2;cursor:pointer}
+.range-dialog button:hover,.range-dialog select:hover{background:#eef3f0}.range-dialog :focus-visible{outline:2px solid #15613f;outline-offset:-2px}
+.range-dialog button:disabled,.range-dialog select:disabled{opacity:.34;cursor:default}
+.range-dialog [data-prev],.range-dialog [data-next],.range-dialog [data-close]{width:44px;font-size:24px}
+.range-nav select{width:auto;max-width:44%;font-weight:600}.range-nav [data-prev]{margin-right:auto}.range-nav [data-next]{margin-left:auto}
+.range-week,.range-days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));text-align:center}
+.range-week{color:#56675d;font-size:13px;margin:7px 0 3px}.range-days button{min-width:0;width:100%;font-variant-numeric:tabular-nums}
+.range-days [data-between]{border-radius:0;background:#e3f0e8}.range-days [aria-pressed=true]{background:#205b40;color:white;font-weight:700}
+.range-days [aria-pressed=true]:hover{background:#184b34}.range-days [aria-current=date]{text-decoration:underline;text-underline-offset:4px}
+.range-dialog .range-shortcuts{flex-wrap:wrap;border-top:1px solid #dbe1dc;margin-top:10px;padding-top:9px;gap:5px}
+.range-shortcuts button{border-color:#c7d0ca;padding-inline:10px;font-size:14px}
+@media(max-width:660px){.cat-tools .range-field{grid-column:1/-1}.cat-tools .range-native{grid-template-columns:1fr 1fr}.cat-tools .range-native label{display:grid;grid-template-columns:minmax(0,1fr)}}
+@media(max-width:430px){.range-dialog{margin:auto auto max(6px,env(safe-area-inset-bottom));padding:12px}.range-days button{min-height:44px}}

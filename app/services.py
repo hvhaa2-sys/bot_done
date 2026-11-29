@@ -14,6 +14,8 @@ from pathlib import Path
 from dataclasses import dataclass, replace
 from zoneinfo import ZoneInfo
 
+from .placements import Placements
+from .placements_query import calendar_reply
 from .max_inbox import MaxInbox
 from .chat_names import ChatNames
 from .consent import Consents
@@ -167,6 +169,7 @@ class Services:
         self.speech = SpeechRecognizer(settings.speech_enabled, settings.speech_python)
         self.base_settings = settings
         self.db = Database(settings.db_path)
+        self.placements = Placements(settings.db_path)
         self.overrides = self._load_overrides()
         self.settings = apply(settings, self.overrides)
         self._llm_fixed = llm is not None  # в тестах модель подменена — не пересоздаём
@@ -598,6 +601,12 @@ class Services:
         Каждое обращение к модели учитывается; после дневного лимита модель не вызывается."""
         limited = self.llm_limit_reached()
         assistant = self.draft_assistant() if draft else self.assistant
+        calendar = calendar_reply(self.placements, question, history or [], self.local_now(), assistant)
+        if calendar is not None:
+            if conversation is not None:
+                conversation.observe(assistant.kb, question)
+                conversation.finish(calendar.decision, calendar.reason)
+            return calendar
         reply = await assistant.answer(question, history, allow_llm=not limited, last_question=last_question,
                                             conversation=conversation)
         if reply.llm_called:
