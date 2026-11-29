@@ -149,3 +149,36 @@ def test_open_period_requires_other_date(calendar, period, reason, reply):
 def test_inclusive_duration(calendar, duration, last):
     calendar.verify("ДП-Ф2", "2026-12-01", "2026-12-16", "Тест", date(2026, 11, 29))
     assert f"01.12.2026 — {last:02}.12.2026" in ask(calendar, f"ДП-Ф2 свободен {duration} с 1 декабря?").text
+
+
+def test_cube_selected_before_handoff_then_switch_to_foodcourt(calendar):
+    from app.config import ROOT
+    from app.core.conversation import Conversation
+    from app.core.knowledge import KnowledgeBase
+
+    kb = KnowledgeBase.load(ROOT / "data/kb")
+    assistant = SimpleNamespace(kb=kb, holding_message="Уточню")
+    picked = "давайте цифровой медиа куб расскажите про него подробнее"
+    first = "а сможете подсказать свободен ли экран с 30 ноября на меся"
+    turns = [dict(question="Какие экраны есть в ВЕЕР Молле?", answer="", decision="answer", reason="", status="sandbox"),
+             dict(question=picked, answer="Неотправленный черновик", decision="escalate",
+                  reason="ungrounded", status="sandbox")]
+    calendar.add("ВР-Э3", "медиа-куб V3", "ВЕЕР Молл", "screen")
+    context = Conversation.replay(kb, turns)
+    def query(text, history=()):
+        return calendar_reply(calendar, text, history, datetime(2026, 11, 29), assistant, context)
+
+    prompt = query(first)
+    assert prompt.reason == "missing_period_end" and "ВР-Э3" in prompt.text
+    context.observe(kb, first)
+    assert "куб" in context.format
+    calendar.verify("ВР-Э3", "2026-11-30", "2026-12-30", "Тест", date(2026, 11, 29), capacity=3)
+    verified = query("до 29 декабря", [(first, prompt.text)])
+    assert verified.sources == ["Календарь мест · ВР-Э3"] and "3" in verified.text
+    assert "медиа-куб" in query("Свободен ли этот экран?").text
+    assert query("а другой экран свободен?").reason == "calendar_place"
+    other = query("а свободен экран на фуд-корте?", [(first, verified.text)])
+    assert other.reason == "calendar_period" and "фуд-корт" in other.text
+    context.observe(kb, "а свободен экран на фуд-корте?")
+    assert "фуд-корт" in context.place
+    assert query("а свободен ли экран?").text == other.text

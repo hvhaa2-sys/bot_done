@@ -15,7 +15,8 @@ from dataclasses import dataclass, replace
 from zoneinfo import ZoneInfo
 
 from .channels.observation import ObservationQueue
-from .placements_query import calendar_reply
+from .core.calendar_period import SINGLE
+from .placements_query import SALES_DATES, calendar_reply
 from .registry_reader import RegistryReader
 from .max_inbox import MaxInbox
 from .chat_names import ChatNames
@@ -623,6 +624,15 @@ class Services:
                 return calendar
         reply = await assistant.answer(question, history, allow_llm=not limited, last_question=last_question,
                                             conversation=conversation)
+        if (self.calendar_reader is not None and reply.is_answer and not reply.reason
+                and conversation and conversation.format and not conversation.placements
+                and not conversation.multiple_venues and not reply.text.rstrip().endswith("?")
+                and not SINGLE.search(question.casefold())
+                and re.search(r"\b(?:подробнее|интересует|понравил\w*|расскажите про)\b", question, re.I)
+                and not re.search(r"\b(?:не интересует|неинтересно|подума\w*|не хочу|не надо)\b", question, re.I)
+                and any(source.startswith("price-") for source in reply.sources)
+                and not any(a.endswith(SALES_DATES) for _, a in (history or [])[-2:])):
+            reply.text += " " + SALES_DATES
         if reply.llm_called:
             self.db.add_usage(self.local_now().strftime("%Y-%m-%d"), reply.tokens)
             if self.llm_limit_reached():

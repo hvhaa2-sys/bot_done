@@ -232,6 +232,7 @@ class Conversation:
     clarifications: int = 0
     changed: bool = False
     multiple_venues: bool = False
+    last_answer_hidden: bool = False
     placements: tuple[Placement, ...] = ()
 
     def _placement(self) -> Placement:
@@ -260,6 +261,8 @@ class Conversation:
         state = cls()
         for turn in turns:
             state.observe(kb, turn["question"])
+            state.last_answer_hidden = (turn["status"] not in ("sent_auto", "draft_sent", "draft_edited")
+                                        and not (turn["status"] == "sandbox" and turn["decision"] == "answer"))
             # Черновик вопроса менеджеру ещё не был задан клиенту.
             if turn["status"] in ("sent_auto", "draft_sent", "draft_edited", "sandbox"):
                 reason = turn["reason"] or ""
@@ -287,6 +290,7 @@ class Conversation:
 
     def observe(self, kb: KnowledgeBase, question: str, *, additional: bool = False) -> None:
         self.changed = False
+        self.last_answer_hidden = False
         if small_talk(question):
             return
         text = canonical_query(active_request(from_translit(question)))
@@ -357,6 +361,15 @@ class Conversation:
         # «Добрый день, …в месяц»: «день» из приветствия не срок и не слово для поиска
         plain = drop_courtesy(positive)
         self._format_query = (question, _format_search_text(kb, plain, kb._format_tokens, formats))
+        # «Свободен ли экран?» ссылается на уже выбранный медиа-куб.
+        # Указание новой зоны, площадки или другого экрана меняет выбор.
+        other_screen = re.search(r"\b(?:другой|следующий|новый)\s+экран", positive)
+        if other_screen:
+            self.place = ""
+        if (formats == ["экран"] and re.search(r"медиа[ -]?куб", self.format)
+                and self.venue == previous.venue and not other_screen
+                and not any(set(kb.normalize(w)) & (kb._place_tokens - _PLACE_SKIP) for w in words if w not in formats)):
+            formats = [self.format]
         if formats:
             selected = " ".join(formats)
             if self.format and not set(kb.normalize(selected)) & set(kb.normalize(self.format)):

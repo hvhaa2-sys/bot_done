@@ -30,10 +30,15 @@ FILLER = {"а", "здравствуйте", "добрый", "день", "под�
 PROMPT = "На какие даты проверить"
 BOTH_PROMPT = "Какое рекламное место и на какие даты проверить"
 MAX_LISTED = 6
+SALES_DATES = "На какие даты проверить это размещение?"
+BOOKING_OFFER = "Если даты подходят, напишите «берём» для оформления размещения."
+POLITE = re.compile(r"^\s*(?:а\s+)?(?:вы\s+)?(?:можете|сможете|можно)\s+подсказать[, ]+", re.I)
+SCREEN_REF = re.compile(r"^(?:этот |тот же |выбранный )?экран$")
 
 
 def place_words(text: str):
     text = re.sub(r"\bфуд[- ]?корт[ае]?\b", "фудкорт", text.casefold().replace("ё", "е"))
+    text = re.sub(r"\bмедиа[- ]?куб", "медиакуб", text)
     text = re.sub(r"\b(?:видеоэкран|телевизор|экран)[ае]?\b", "экран", text)
     text = re.sub(r"\bатриум[ае]?\b", "атриум", text)
     text = re.sub(r"\bсветов\w*\s+короб\w*", "лайтбокс", text)
@@ -81,14 +86,16 @@ def fitting(text, places):
 def remembered(conversation, places):
     """Места календаря по ТЦ, формату и зоне, которые клиент назвал раньше.
     None — клиент ТЦ не называл, пустой список — такого места в календаре нет."""
-    if conversation is None or not conversation.venue or conversation.multiple_venues:
+    if conversation is None or conversation.multiple_venues or conversation.placements:
+        return None
+    if not conversation.venue and not conversation.format:
         return None
     venue = stems(conversation.venue)
     detail = stems(" ".join((conversation.format, conversation.place)))
 
     def fits(place):
         own = stems(place["venue"])
-        return bool(own) and not own - venue and not detail - stems(place["title"])
+        return (not venue or (own and not own - venue)) and not detail - stems(place["title"])
     return [p for p in places if fits(p)]
 
 
@@ -140,15 +147,20 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
                    conversation=None) -> Reply | None:
     today = now.date()
     text = question.casefold().replace("ё", "е")
-    previous = history[-1][1] if history else ""
+    previous = history[-1][1] if history and not (conversation and conversation.last_answer_hidden) else ""
+    sales_prompt = previous.endswith(SALES_DATES)
     period_prompt = previous.startswith(PROMPT + " ")
     place_prompt = previous.startswith(PLACE_PROMPT + " ")
     edge_prompt = EDGE_PROMPT.fullmatch(previous)
     both_prompt = previous.startswith(BOTH_PROMPT + "?")
     known = PREVIOUS.match(previous) if "Сверено с календарём " in previous else None
+    if known and BOOKING_OFFER in previous and text.strip(" .!?") in {"берем", "беру"}:
+        title, first, last = known.groups()
+        return Reply(ANSWER, f"Для оформления размещения «{title}» с {first} по {last} подключится менеджер. "
+                     "Бронь требует его подтверждения.", 1, "lead")
     intent = ASK.search(text)
     simple_request = re.match(r"можно(?:\s+ли)?\s+", text.strip())
-    if len(text) > 400 or not (intent or simple_request or period_prompt or edge_prompt or place_prompt or both_prompt or known):
+    if len(text) > 400 or not (intent or simple_request or sales_prompt or period_prompt or edge_prompt or place_prompt or both_prompt or known):
         return None
     if assistant.kb.matched_stop_topic(question):
         return None
@@ -163,6 +175,7 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
         if not intent and not (window or day or place_prompt or both_prompt):
             return None
         remaining = window[2] if window else text
+        remaining = POLITE.sub("", remaining)
         if day:
             remaining = ""
         if not intent and not (place_prompt or both_prompt) and place_words(remaining) not in (Counter(), Counter({"а": 1})):
@@ -171,10 +184,16 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
         place = resolve(remaining, places)
         # Используем только последнее показанное клиенту место и исходный период.
         # Даты предложенного свободного окна в конце ответа не меняют контекст.
-        only_dates = not place_words(ASK.sub(" ", remaining).strip()) or remaining.strip(" !?.") == "а"
-        if not place and only_dates:
+        subject = " ".join(place_words(ASK.sub(" ", remaining)).elements())
+        only_dates = subject in ("", "он", "оно", "этот вариант")
+        screen_ref = bool(SCREEN_REF.fullmatch(subject))
+        asked = intent or both_prompt or sales_prompt
+        options = remembered(conversation, places) if not place and (only_dates or screen_ref) and asked else None
+        if not place and (only_dates or screen_ref):
             if known:
                 place = next((p for p in places if p["title"] == known[1]), None)
+                if intent and options is not None and place not in options:
+                    place = None
             elif edge_prompt and window:
                 place = next((p for p in places if label(p) == edge_prompt[2]), None)
                 bound = datetime.strptime(edge_prompt[3], "%d.%m.%Y").date()
@@ -185,11 +204,25 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
             elif period_prompt:
                 title = previous[len(PROMPT)+1:].partition("?")[0]
                 place = next((p for p in places if p["title"] == title), None)
-        asked = intent or both_prompt
-        # «А свободно?» после разговора об одном месте: ТЦ и носитель клиент уже назвал.
-        options = remembered(conversation, places) if not place and only_dates and asked else None
-        if options and len(options) == 1:
+        if place and screen_ref and place["medium"] != "screen":
+            place = None
+        if not place and screen_ref:
+            screens = [p for p in places if p["medium"] == "screen"]
+            options = screens if options is None else [p for p in options if p["medium"] == "screen"]
+        if not place and options and len(options) == 1:
             place = options[0]
+        if asked and subject in ("другой экран", "следующий экран", "новый экран"):
+            screens = [p for p in places if p["medium"] == "screen"]
+            if conversation and conversation.venue and not conversation.multiple_venues:
+                screens = [p for p in screens if not stems(p["venue"]) - stems(conversation.venue)]
+            return choose_place(screens, window)
+        if (not place and asked and not screen_ref and not only_dates and conversation and conversation.venue
+                and not conversation.multiple_venues and not conversation.placements):
+            # «А экран на фуд-корте?» — новое место, но всё ещё в выбранном ТЦ.
+            listed = fitting(remaining, places)
+            local = [p for p in listed if not stems(p["venue"]) - stems(conversation.venue)]
+            if len(local) == 1:
+                place = local[0]
         if day and known:
             first_day, end_day = (datetime.strptime(v, "%d.%m.%Y").date() for v in known.groups()[1:])
             if (first_day.year, first_day.month) == (end_day.year, end_day.month):
@@ -202,7 +235,7 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
                 first, last, _ = window
                 if asked and ((first and first < today) or (last and last < today) or (first and last and first > last)):
                     raise ValueError("Неверные даты")
-            if only_dates and asked and not day:
+            if (only_dates or screen_ref) and asked and not day:
                 if options == []:
                     return Reply(ESCALATE, assistant.holding_message, 0, "calendar_unlisted")
                 return choose_place(options or [], window)
@@ -233,6 +266,8 @@ def calendar_reply(registry: Placements, question: str, history: list, now: date
     else:
         message = ("по календарю место свободно. Бронь подтверждает менеджер." if free else
                    "часть или весь период уже занят.")
+    if free:
+        message += " " + BOOKING_OFFER
     if alternative:
         start, end = alternative
         dates_text = f"{start:%d.%m.%Y}" if start == end else f"{start:%d.%m.%Y} — {end:%d.%m.%Y}"

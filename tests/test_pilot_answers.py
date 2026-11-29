@@ -183,3 +183,59 @@ def test_glad_you_chose_the_mall_is_not_an_order():
     assert drop_order_talk("Отлично! Вы выбрали экран.", "Экран 42 000 ₽.") == ("Отлично! Вы выбрали экран.", True)
     assert drop_order_talk("Отлично, что вы выбрали экран за 42 000 ₽. Итого к оплате 42 000 ₽.",
                            "Экран 42 000 ₽.")[1] is True
+
+
+def test_cube_offer_leads_to_calendar_and_booking(kb, tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.core.client_intent import is_ready_to_buy
+    from app.core.real_flow import BusinessAssistant
+    from app.placements import Placements
+    from app.placements_query import SALES_DATES
+    from app.services import Services
+
+    question = "давайте цифровой медиа куб расскажите про него подробнее"
+    raw = json.dumps({"answer": "Цифровой медиа-куб в ВЕЕР Молле расположен на 1 уровне у центрального входа. "
+                      "Он имеет 4 грани с общим разрешением 3072×1600 px и демонстрирует ролики длительностью до 10 секунд, "
+                      "144 показа в день. Стоимость размещения — 68 250 ₽ в месяц, в ноябре–декабре — 81 900 ₽ в месяц.",
+                      "confidence": 1, "needs_manager": False}, ensure_ascii=False)
+    model = FakeLLM([raw])
+    calendar = Placements(tmp_path / "calendar.db")
+    calendar.seed()
+    calendar.add("ВР-Э3", "медиа-куб V3", "ВЕЕР Молл", "screen")
+    services = SimpleNamespace(calendar_reader=calendar, assistant=BusinessAssistant(kb, model),
+                               llm_limit_reached=lambda: False, db=Mock(), local_now=lambda: datetime(2026, 11, 29))
+    history = [("Какие форматы есть в ВЕЕР Молле?", "Есть экраны и медиа-куб.")]
+    context = Conversation()
+    context.observe(kb, history[0][0])
+
+    def ask(text):
+        return asyncio.run(Services.answer(services, text, history, conversation=context))
+
+    reply = ask(question)
+    assert reply.is_answer and "3072×640" in reply.text and "3072×1600" not in reply.text
+    assert reply.text.endswith(SALES_DATES)
+    history.append((question, reply.text))
+    period = "с 30 ноября по 29 декабря"
+    pending = ask(period)
+    assert pending.reason == "calendar_unverified" and "берём" not in pending.text
+    calendar.verify("ВР-Э3", "2026-11-30", "2026-12-29", "Тест", date(2026, 11, 29), capacity=2)
+    offer = ask(period)
+    assert offer.is_answer and "медиа-куб" in offer.text and "на весь период: 2" in offer.text
+    assert "«берём»" in offer.text and is_ready_to_buy("берём")
+    history.append((period, offer.text))
+    lead = ask("Берём!")
+    assert lead.reason == "lead" and "медиа-куб" in lead.text and "29.12.2026" in lead.text
+    assert calendar.entries("ВР-Э3") == []
+    assert len(model.calls) == 1
+
+
+def test_no_resolution_repair_from_another_venue(kb):
+    from app.core.answer_grounding import correct_mixed_dimensions
+    from app.core.knowledge import SearchHit
+
+    sources = [SearchHit(c, 1) for c in kb.chunks if "3072×640" in c.text]
+    answer = "Медиа-куб в Глобусе с общим разрешением 3072×1600 px."
+    assert correct_mixed_dimensions(kb, answer, "Медиа-куб в Глобусе", sources) == answer
