@@ -104,11 +104,11 @@ def csv_download(rows, filename, venue=""):
                              f"""attachment; filename="{filename}.csv"; filename*=UTF-8''{localized}"""})
 
 
-def booking_receipt(entry, code):
+def booking_receipt(entry, place):
     a, b = (date.fromisoformat(entry[k]) for k in ("starts", "ends"))
     source = " · С бумажного листка" if entry["source"] == "paper" else ""
     return (f'<section class="reg-receipt" role="status"><strong>Запись сохранена</strong>'
-            f'<p>{e(entry["reference"])} · {e(code)} · {a:%d.%m.%Y} — {b:%d.%m.%Y}</p>'
+            f'<p>{e(place["title"])}</p><p>{e(entry["reference"])} · {e(place["code"])} · {a:%d.%m.%Y} — {b:%d.%m.%Y}</p>'
             f'{STATES[entry["kind"]]}{source}</section>')
 
 
@@ -142,8 +142,49 @@ def review_edits(entry, draft, initial, reporting):
     return values, note
 
 
-def booking_form(code, search, values, *, reporting, edit=0, checked=False, quick=False, initial=None, reviewing=False,
+def booking_location(places, code):
+    by_venue = {}
+    for place in places:
+        by_venue.setdefault(place["venue"] or "Без ТЦ", []).append((place["code"], place["title"]))
+    groups = "".join(f'<optgroup label="{e(venue)}">{options(items, code)}</optgroup>'
+                     for venue, items in by_venue.items())
+    return (f'<fieldset class="booking-location"><legend>Где бронируем</legend><div>'
+            '<label hidden>Торговый центр<select data-booking-venue></select></label>'
+            f'<label>Баннер или экран<select name="code" required>{groups}</select></label></div></fieldset>'
+            + """<script>(() => {
+              const field = document.currentScript.previousElementSibling;
+              const venue = field.querySelector('[data-booking-venue]');
+              const place = field.querySelector('select[name=code]');
+              const groups = Array.from(place.querySelectorAll('optgroup'));
+              const initial = place.selectedOptions[0];
+              for (const group of groups) venue.add(new Option(group.label, group.label));
+              venue.value = initial.parentElement.label;
+              function showPlaces(selected) {
+                const group = groups[venue.selectedIndex];
+                const prompt = new Option('Выберите баннер или экран', '');
+                prompt.disabled = true;
+                const prefix = group.label + ' · ';
+                const choices = Array.from(group.children, option => {
+                  const title = option.textContent;
+                  return new Option(title.startsWith(prefix) ? title.slice(prefix.length) : title, option.value);
+                });
+                place.replaceChildren(prompt, ...choices);
+                place.value = selected;
+              }
+              showPlaces(initial.value);
+              venue.addEventListener('change', () => showPlaces(''));
+              venue.parentElement.hidden = false;
+            })()</script>""")
+
+
+def booking_form(place, search, values, *, reporting, places=(), edit=0, checked=False, quick=False, initial=None, reviewing=False,
                  confirming_hold=False):
+    code = place["code"]
+    location = hidden("code", code)
+    if edit:
+        location += f'<p class="booking-fixed-place"><strong>Рекламное место</strong><br>{e(place["title"])} · {e(code)}</p>'
+    elif places:
+        location = booking_location(places, code)
     request_key = values.get("request_key") or secrets.token_urlsafe(24)
     selected_kind = values.get("kind", "hold")
     choice = "".join(f'<option value="{key}" {"selected" if key == selected_kind else ""}>{name}</option>'
@@ -164,7 +205,7 @@ def booking_form(code, search, values, *, reporting, edit=0, checked=False, quic
                  'Переношу запись с бумажного листка</label>')
     original = "".join(hidden("initial_" + k, v) for k, v in (initial or {}).items())
     button = "Подтвердить изменения" if reviewing else "Сохранить бронь" if quick else "Сохранить"
-    return f'''<form class="reg-form" method="post" action="{ROOT}/save">{original}{hidden("code", code)}{hidden("search", search) if search else ""}{hidden("view", "reserve") if quick else ""}
+    return f'''<form class="reg-form" method="post" action="{ROOT}/save">{original}{location}{hidden("search", search) if search else ""}{hidden("view", "reserve") if quick else ""}
                 {hidden('request_key', request_key) if not edit else ''}{hidden("from_picker", 1) if checked or quick or values.get("from_picker") else ""}{hidden('entry_id', edit)}{hidden('revision', values.get('revision', 0))}
                 <label>Кампания<input required maxlength="100" name="reference" value="{e(values.get('reference', ''))}"></label>
                 {date_fields(values.get('starts', ''), values.get('ends', ''))}
@@ -321,7 +362,7 @@ def install(app, services, admin_page, stylesheet):
                 entry = next((r for r in registry.entries(code) if r["id"] == saved), None)
                 if not entry:
                     return render(admin, body + "<p>Запись не найдена.</p></section>", 404)
-                body += booking_receipt(entry, code)
+                body += booking_receipt(entry, target)
             else:
                 if draft is None and selected:
                     slots = registry.free_slots(code, *selected, today)
@@ -329,7 +370,7 @@ def install(app, services, admin_page, stylesheet):
                         warning = str(UnverifiedSale(*selected)) if slots is None else "Доступность изменилась. Выберите другие даты."
                         body += f'<p role="status" class="reg-message">{e(warning)}</p>'
                 values = draft if draft is not None else {"starts":start, "ends":end}
-                body += booking_form(code, search, values, reporting=reporting, quick=True)
+                body += booking_form(target, search, values, reporting=reporting, quick=True)
             body += f'<a class="cat-link" href="{calendar_url}">Календарь места</a></section>'
             return render(admin, body + placements_dates.period_dialog(first, today), status)
         sections = [
@@ -355,7 +396,7 @@ def install(app, services, admin_page, stylesheet):
             entries = registry.entries(place["code"])
             saved_entry = next((r for r in entries if r["id"] == saved), None)
             if saved_entry:
-                body += booking_receipt(saved_entry, place["code"])
+                body += booking_receipt(saved_entry, place)
         if overview:
             body += catalog(places, bookings, first, today, venue, medium or "", free, options,
                             start=start, end=end, selected=selected, error=date_error)
@@ -403,11 +444,11 @@ def install(app, services, admin_page, stylesheet):
             baseline = edit_fields(entry, reporting) if entry else None
             if entry and draft and not conflict and initial:
                 baseline = initial
-            form = booking_form(code, search, values, reporting=reporting, edit=edit, checked=selected,
+            form = booking_form(place, search, values, reporting=reporting, places=places, edit=edit, checked=selected,
                                 initial=baseline, reviewing=conflict, confirming_hold=entry is not None and entry["kind"] == "hold")
             body += f'''<details id="booking" class="card" open><summary>{'Изменить запись' if entry else 'Добавить размещение'}</summary>
                 {note}{form}</details>'''
-            body += '<div class="card"><h2>Записи за месяц</h2>'
+            body += f'<div class="card"><h2>Записи за месяц</h2><p class="muted">{e(place["title"])}</p>'
             visible = [r for r in entries if r["starts"][:7] <= month <= r["ends"][:7]]
             for r in visible:
                 link = ROOT + "?" + urlencode({"code": code, "month": month, "edit": r["id"], **({"search": search} if search else {})})
