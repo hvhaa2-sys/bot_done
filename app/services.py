@@ -269,6 +269,7 @@ class Services:
         if not await sender(conn.id, dialog["chat_id"], text):
             self.db.set_dialog_status(dialog_id, dialog["status"], answer=dialog["answer"])
             return "failed"
+        self.db.record_delivery(dialog_id)
         if not draft:
             self.in_background(self.collect_candidates(
                 source="card", connection_id=conn.id, chat_id=dialog["chat_id"], dialog_id=dialog_id,

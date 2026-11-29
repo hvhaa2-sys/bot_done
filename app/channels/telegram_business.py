@@ -369,7 +369,8 @@ async def flush_messages(bot, services, buffer, key):
         else:
             stale = time.time() - rows[-1]["sent_at"] > services.settings.stale_message_minutes * 60
             draft = stale or any(row["mode"] == "draft" for row in rows)
-            await _answer_client(bot, services, *key, text, client, batch=(key, mids), force_draft=draft)
+            await _answer_client(bot, services, *key, text, client, batch=(key, mids), force_draft=draft,
+                                 received_at=min(r["sent_at"] for r in rows))
         inbox.finish(key, mids)
 
 
@@ -399,7 +400,7 @@ async def answer_client(bot: Bot, services: Services, connection_id: str, chat_i
 
 
 async def _answer_client(bot: Bot, services: Services, connection_id: str, chat_id: int, text: str,
-                         client: str = "", *, batch=None, force_draft=False) -> None:
+                         client: str = "", *, batch=None, force_draft=False, received_at=None) -> None:
     inbox = services.db.telegram_inbox
 
     def current():
@@ -414,7 +415,7 @@ async def _answer_client(bot: Bot, services: Services, connection_id: str, chat_
         conn = replace(conn, mode="draft")
     checkpoint = (lambda dialog_id: inbox.mark_delivery(*batch, dialog_id)) if batch else None
     out = await process_client_message(services, conn, chat_id, text, client, current_connection=current,
-                                       before_commit=checkpoint)
+                                       before_commit=checkpoint, received_at=received_at if received_at is not None else time.time())
     if checkpoint and not out.dialog_id:
         with services.db.conn:
             checkpoint(None)
@@ -437,6 +438,8 @@ async def _answer_client(bot: Bot, services: Services, connection_id: str, chat_
     sent = False
     if out.to_client:
         sent = conn.can_reply and await send_to_client(bot, services, conn.id, chat_id, out.to_client)
+        if sent and out.dialog_id and not out.to_manager:
+            services.db.record_delivery(out.dialog_id)
         current = services.db.get_connection(conn.id)
         if not current or current.mode in D.SILENT_MODES:
             return
@@ -493,7 +496,9 @@ async def on_draft_decision(cb: CallbackQuery, bot: Bot, services: Services) -> 
         if claimed:
             ok = await send_to_client(bot, services, conn.id, dialog["chat_id"], services.sign(dialog["answer"]))
             note = "Отправлено клиенту." if ok else send_failure(conn)
-            if not ok:  # вернуть черновик: менеджер сможет нажать ещё раз
+            if ok:
+                services.db.record_delivery(dialog["id"])
+            else:  # вернуть черновик: менеджер сможет нажать ещё раз
                 services.db.set_dialog_status(dialog["id"], dialog["status"])
     if not claimed:
         await cb.answer("Черновик уже обработан.")
@@ -533,6 +538,7 @@ async def on_manager_edit(message: Message, bot: Bot, services: Services) -> Non
         await message.answer("Этот черновик уже обработан.")
         return
     if await send_to_client(bot, services, conn.id, dialog["chat_id"], message.text):
+        services.db.record_delivery(dialog["id"])
         await message.answer("Ваш вариант отправлен клиенту.")
         await collect_quietly(services, "card", conn.id, dialog["chat_id"], dialog["id"], dialog["question"],
                               message.text)

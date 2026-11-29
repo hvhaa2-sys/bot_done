@@ -74,6 +74,7 @@ class Outgoing:
 
 async def process_client_message(services: Services, conn: Connection, chat_id: int, text: str,
                                  client: str = "", *, current_connection: Callable[[], Connection | None] | None = None,
+                                 received_at: float | None = None,
                                  before_commit: Callable[[int], None] | None = None) -> Outgoing:
     """client — имя клиента для карточки менеджеру (в журнал не пишется)."""
     if conn.mode in D.SILENT_MODES:
@@ -124,7 +125,7 @@ async def process_client_message(services: Services, conn: Connection, chat_id: 
         connection_id=conn.id, chat_id=chat_id, question=text, answer=reply.text,
         decision=reply.decision, reason=reply.reason, confidence=reply.confidence,
         status=status, sources=reply.sources, latency_ms=reply.latency_ms, mode=mode,
-        kb_version=services.kb_version, before_commit=before_commit,
+        kb_version=services.kb_version, before_commit=before_commit, received_at=received_at,
     )
 
     # Что клиент уже назвал за разговор: ТЦ, формат, срок, бюджет — менеджеру не листать переписку

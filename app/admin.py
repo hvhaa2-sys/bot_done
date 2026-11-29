@@ -30,7 +30,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .admin_guard import AdminGuard
 from . import db as D
-from . import onboarding
+from . import onboarding, pilot_report
 from .channels.flow import human_reason
 from .core.assistant import SKIP
 from .core.conversation import Conversation
@@ -447,7 +447,7 @@ text-decoration:none}.palette .hit span{font-size:13px;color:var(--muted);white-
 ::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}.typing i{opacity:.7}}
 """
 
-NAV = [("/", "Обзор"), ("/dialogs", "Диалоги"), ("/observe", "Наблюдение"), ("/learn", "Обучение"), ("/kb", "База знаний"),
+NAV = [("/", "Обзор"), ("/pilot", "Итоги пилота"), ("/dialogs", "Диалоги"), ("/observe", "Наблюдение"), ("/learn", "Обучение"), ("/kb", "База знаний"),
        ("/invite", "Клиенты в MAX"), ("/exam", "Экзамен"), ("/settings", "Настройки"), ("/onboarding", "Внедрение")]
 NAV_GROUPS = {"/dialogs": "Разговоры", "/learn": "Бот"}  # подпись группы в меню перед этим пунктом
 
@@ -1146,6 +1146,34 @@ def create_app(services: Services) -> FastAPI:
     @app.get("/", dependencies=[Depends(auth)])
     async def dashboard() -> HTMLResponse:
         return page("Обзор", dashboard_html(services), poll=LIVE_SECONDS)
+
+    def pilot_data(start, end):
+        try:
+            first, last, lo, hi = pilot_report.week_bounds(start, end, services.local_now())
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(422, "Выберите первую и последнюю неделю периода.") from exc
+        return first, last, pilot_report.pilot_rows(services.db, lo, hi)
+
+    @app.get("/pilot", dependencies=[Depends(auth)])
+    async def pilot(start: str = "", end: str = "") -> HTMLResponse:
+        first, last, rows = pilot_data(start, end)
+        values = "".join(f"<tr><td>{escape(label)}</td><td>{value if value is not None else '—'}</td></tr>"
+                         for label, value in rows)
+        empty = '<p class="muted">Данных пока нет.</p>' if not rows[0][1] else ""
+        body = f"""<h1>Итоги пилота</h1>
+<form method="get"><label>С недели <input type="week" name="start" value="{first}" required></label>
+<label>По неделю <input type="week" name="end" value="{last}" required></label>
+<button>Показать</button> <a href="/pilot.csv?start={first}&amp;end={last}">Скачать CSV</a></form>
+{empty}<table><thead><tr><th>Показатель</th><th>Значение</th></tr></thead><tbody>{values}</tbody></table>
+<p class="hint">Ожидание считается до первого ответа. С ботом учитываются подтверждённые отправки
+с известным временем обращения, включая отправленные менеджером черновики.</p>"""
+        return page("Итоги пилота", body, "/pilot")
+
+    @app.get("/pilot.csv", dependencies=[Depends(auth)])
+    async def pilot_csv(start: str = "", end: str = "") -> Response:
+        first, last, rows = pilot_data(start, end)
+        return Response(pilot_report.report_csv(rows, first, last), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f"attachment; filename=pilot-{first}-{last}.csv"})
 
     @app.post("/sandbox", dependencies=[Depends(auth)])
     async def sandbox(request: Request, question: str = Form(...)) -> HTMLResponse:
