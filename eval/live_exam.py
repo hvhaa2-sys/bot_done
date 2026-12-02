@@ -275,7 +275,7 @@ def summary(tag: str, version: int | None = None) -> None:
     topics = {t: {"n": len(g), "верно": sum(r["outcome"] in GOOD[r["expected"]] for r in g)}
               for t in TOPICS if (g := [r for r in done if r["topic"] == t])}
     result = {
-        "kind": "summary", "tag": tag, "kb_version": version, "items": len(rows), "errors": len(rows) - len(done),
+        "kind": "summary", "tag": tag, "kb_version": version, "items": len(rows), "errors": sum(bool(r["error"]) for r in rows), "на_паузе": len(paused),
         "expected": {e: len(g) for e, g in by_expected.items()},
         "верное_действие": {e: f"{correct[e]}/{len(g)}" for e, g in by_expected.items()},
         "что_сделал_бот": {e: dict(c) for e, c in confusion.items()},
