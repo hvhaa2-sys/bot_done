@@ -247,9 +247,24 @@ GOOD = {"answer": {"answer", "clarify"}, "manager": {"manager", "manager_quiet",
         "silent": {"silent", "manager_quiet"}}
 
 
+def paused_ids() -> set:
+    """Обращения в первые MANAGER_PAUSE_MINUTES после ответа Кати: бот в это время молчит сам."""
+    pause = int(os.environ.get("MANAGER_PAUSE_MINUTES", "30")) * 60
+    last, paused = {}, set()
+    for item in sorted(read_jsonl(OUT / "set.jsonl"), key=lambda i: (i["chat"], i["at"])):
+        if item["chat"] in last and item["at"] - last[item["chat"]] < pause:
+            paused.add(item["id"])
+        if item["reply_after_s"] is not None:
+            last[item["chat"]] = item["at"] + item["reply_after_s"]
+    return paused
+
+
 def summary(tag: str, version: int | None = None) -> None:
+    paused = paused_ids()
     rows = read_jsonl(OUT / f"results-{tag}.jsonl")
-    done = [r for r in rows if not r["error"]]
+    say(kind="paused", paused=len(paused), total=len(rows))
+    # Считаем только то, что бот решал бы сам: на паузе после ответа Кати он молчит
+    done = [r for r in rows if not r["error"] and r["id"] not in paused]
     by_expected = {e: [r for r in done if r["expected"] == e] for e in EXPECTED}
     confusion = {e: Counter(r["outcome"] for r in group) for e, group in by_expected.items()}
     correct = {e: sum(r["outcome"] in GOOD[e] for r in group) for e, group in by_expected.items()}
