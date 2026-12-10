@@ -2,6 +2,7 @@
 import asyncio
 import datetime as dt
 from dataclasses import replace
+from itertools import count
 
 import pytest
 from aiogram import Bot
@@ -53,9 +54,12 @@ def connect(dp, bot):
     }})
 
 
+MESSAGE_IDS = count(100)
+
+
 def client_message(text, from_id=CLIENT):
     return {"business_message": {
-        "message_id": 1, "date": NOW, "business_connection_id": CONN, "text": text,
+        "message_id": next(MESSAGE_IDS), "date": NOW, "business_connection_id": CONN, "text": text,
         "chat": {"id": CLIENT, "type": "private", "first_name": "Client"},
         "from": {"id": from_id, "is_bot": False, "first_name": "X"},
     }}
@@ -128,6 +132,7 @@ def test_rejected_price_draft_requires_manager_reply(env, mode):
     feed(dp, bot, client_message("Сколько стоит лайтбокс у главного входа?"))
     row = services.db.recent_dialogs(1)[0]
     assert row["reason"].startswith("price_mismatch")
+    assert asyncio.run(services.decide_draft(row["id"], "send")) == "edit_required"
     card = rec.sent[-1]
     before = list(to_client(rec))
     expected = [services.assistant.holding_message] if mode == "auto" else []
@@ -177,12 +182,16 @@ def test_owner_photo_pauses_bot(env):
     assert to_client(rec) == []
 
 
-def test_stale_message_ignored(env):
+def test_stale_question_is_visible_to_manager_without_sending(env):
     services, dp, bot, rec = auto_env(env)
     old = client_message("Сколько стоит экран в атриуме?")
     old["business_message"]["date"] = NOW - 3600
     feed(dp, bot, old)
-    assert to_client(rec) == [] and services.db.stats()["total"] == 0
+    feed(dp, bot, old)
+    assert not to_client(rec)
+    row, = services.db.recent_dialogs(10)
+    assert row["question"] == old["business_message"]["text"]
+    assert (row["status"], row["reason"]) == (D.ESCALATED, "telegram_backlog")
 
 
 def test_holding_message_is_not_repeated_but_bot_keeps_answering(env):

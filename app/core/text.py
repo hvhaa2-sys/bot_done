@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from functools import lru_cache
 
 import snowballstemmer
@@ -87,6 +88,12 @@ _MIXED_WORD_RE = re.compile(r"\b(?=\w*[а-яё])(?=\w*[a-z])\w+\b", re.IGNORECAS
 _LATIN_SOUND = str.maketrans("abdefgiklmnorstuvzBDFGILNSUVZ", "абдефгиклмнорстувзБДФГИЛНСУВЗ")
 
 
+def strip_invisible(text: str) -> str:
+    """Убрать невидимые символы форматирования (U+200B, мягкий перенос, метки направления, BOM).
+    Они рвут слово: «ски\u200bдка» проходила мимо стоп-темы, «свобо\u200bден» — мимо вопроса о занятости."""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
 def fix_mixed_script(text: str) -> str:
     return _MIXED_WORD_RE.sub(lambda m: m.group(0).translate(_LATIN_TO_CYRILLIC).translate(_LATIN_SOUND), text)
 
@@ -135,7 +142,7 @@ STOPWORDS = _STOPWORDS  # для нормализации запросов в kn
 
 # Snowball режет формы одного слова по-разному: «экран», «экраны» → экра, а «экранов» → экран.
 # Вопрос «экраны» не находил текст «экранов» — сводим к одной основе
-_STEM_FIX = {"экра": "экран", "площадок": "площадк", "каток": "катк", "дня": "ден", "дне": "ден"}
+_STEM_FIX = {"экра": "экран", "площадок": "площадк", "каток": "катк", "дня": "ден", "дне": "ден", "ночн": "ноч"}
 
 
 @lru_cache(maxsize=50_000)

@@ -58,9 +58,30 @@ def unknown_amounts(answer: str, allowed: set[int]) -> list[int]:
     return [a for a in extract_amounts(answer) if a not in allowed]
 
 
-def ungrounded_numbers(answer: str, seen: str, allowed: set[int] = frozenset(), min_value: int = 1000) -> list[int]:
+def ungrounded_numbers(answer: str, seen: str, allowed: set[int] = frozenset(), min_value: int = 1000,
+                       *, traffic_context: str = "") -> list[int]:
     """Числа от min_value в ответе, которых нет ни в seen (контекст, вопрос, история), ни в прайсе."""
     known = set(extract_numbers(seen)) | set(allowed)
+    # Удаляем только проверенное вхождение: та же цифра в цене рядом проверяется отдельно.
+    traffic = re.compile(r"человек|посетител|посещаемост|проходимост|трафик", re.I)
+    money = re.compile(r"₽|руб|цен[ауые]|стоит|стоимост|бюджет|тариф|оплат", re.I)
+    if traffic_context and traffic.search(answer):
+        counts = [n for line in traffic_context.splitlines() if traffic.search(line) and not money.search(line)
+                  for n in extract_numbers(line) if n >= 1000]
+
+        def checked(m):
+            count = extract_numbers(m[0])[0]
+            return "" if any(abs(n - count) <= 1000 for n in counts) else m[0]
+
+        pattern = r"\b\d+\s+тысяч\w*(?=\s+(?:человек|посетител))"
+        topic_first = r"(?<=\s)\d+\s+тысяч\w*(?=\s*(?:в\s+(?:месяц|день|год)|$))"
+        parts = re.split(r"([.!?\n])", answer)
+        for i, part in enumerate(parts):
+            if not money.search(part):
+                parts[i] = re.sub(pattern, checked, part, flags=re.I)
+                if re.search(r"(?:проходимость|посещаемость|трафик)\s*(?:составляет|около|—|-)?\s*\d+", part, re.I):
+                    parts[i] = re.sub(topic_first, checked, parts[i], flags=re.I)
+        answer = "".join(parts)
     return [n for n in extract_numbers(answer) if n >= min_value and n not in known]
 
 

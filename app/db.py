@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .core.pii import mask_pd
 from .core.facts import contains
+from .telegram_inbox import TelegramInbox
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS connections (
@@ -154,6 +155,8 @@ class Database:
         if "kb_version" not in columns:
             self.conn.execute("ALTER TABLE dialogs ADD COLUMN kb_version INTEGER")
         # Наблюдение: через сколько секунд менеджер ответил клиенту сам (до бота)
+        if "received_at" not in columns:
+            self.conn.execute("ALTER TABLE dialogs ADD COLUMN received_at REAL")
         if "reply_after_s" not in columns:
             self.conn.execute("ALTER TABLE dialogs ADD COLUMN reply_after_s REAL")
         # Одобрение подключений: в старых базах подключения создавал сам владелец — считаем одобренными
@@ -170,6 +173,8 @@ class Database:
         if "source_message_ids" not in candidate_columns:
             self.conn.execute("ALTER TABLE candidates ADD COLUMN source_message_ids TEXT NOT NULL DEFAULT '[]'")
         self.conn.commit()
+
+        self.telegram_inbox = TelegramInbox(self.conn)
 
     # --- подключения Telegram Business ---
     def upsert_connection(self, id: str, owner_user_id: int, owner_chat_id: int,
@@ -255,15 +260,18 @@ class Database:
     # --- журнал диалогов ---
     def log_dialog(self, *, connection_id: str | None, chat_id: int | None, question: str,
                    answer: str, decision: str, reason: str, confidence: float, status: str,
-                   sources: list[str], latency_ms: int, mode: str, kb_version: int | None = None) -> int:
-        cur = self.conn.execute(
-            """INSERT INTO dialogs (connection_id, chat_id, question, answer, decision, reason,
-                 confidence, status, sources, latency_ms, mode, created_at, kb_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (connection_id, chat_id, mask_pd(question), answer, decision, reason, confidence, status,
-             json.dumps(sources, ensure_ascii=False), latency_ms, mode, time.time(), kb_version),
-        )
-        self.conn.commit()
+                   sources: list[str], latency_ms: int, mode: str, kb_version: int | None = None,
+                   before_commit=None, received_at: float | None = None) -> int:
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT INTO dialogs (connection_id, chat_id, question, answer, decision, reason,
+                     confidence, status, sources, latency_ms, mode, created_at, kb_version, received_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (connection_id, chat_id, mask_pd(question), answer, decision, reason, confidence, status,
+                 json.dumps(sources, ensure_ascii=False), latency_ms, mode, time.time(), kb_version, received_at),
+            )
+            if before_commit is not None:
+                before_commit(cur.lastrowid)
         return int(cur.lastrowid)
 
     # --- наблюдение: бот молчит, записываем вопросы и как быстро ответил менеджер ---
@@ -312,6 +320,13 @@ class Database:
 
     def get_dialog(self, dialog_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM dialogs WHERE id=?", (dialog_id,)).fetchone()
+
+    def record_delivery(self, dialog_id: int) -> None:
+        """Отметить первый содержательный ответ после подтверждения отправки каналом."""
+        with self.conn:
+            self.conn.execute("""UPDATE dialogs SET reply_after_s=MAX(0, ?-received_at)
+                                 WHERE id=? AND received_at IS NOT NULL AND reply_after_s IS NULL""",
+                              (time.time(), dialog_id))
 
     def set_dialog_status(self, dialog_id: int, status: str, answer: str | None = None) -> None:
         if answer is None:
@@ -602,7 +617,7 @@ class Database:
         rows = self.conn.execute(
             """SELECT * FROM observed_messages WHERE connection_id=? AND chat_id=? AND message_id<=?
                ORDER BY message_id DESC LIMIT 100""", (connection_id, chat_id, message_id)).fetchall()
-        if not rows or rows[0]["role"] != "manager":
+        if not rows or rows[0]["message_id"] != message_id or rows[0]["role"] != "manager":
             return None
         manager, client = [], []
         i = 0

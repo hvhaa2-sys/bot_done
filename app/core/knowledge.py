@@ -238,7 +238,24 @@ class KnowledgeBase:
             if rows:
                 # Только прайс по возрастанию: с заметками впереди модель называла самой дешёвой вторую строку
                 return self._for_position(rows[:10], query)
+        if malls and not re.search(r"welcome|велком|приветствен", low) and re.search(r"\b(?:всех|все)\s+(?:(?:медиа|видео)[ -]?)?(?:экран|носител)|\bпакет\w*\b", low):
+            bundle = [h for h in pool if h.chunk.kind == "price" and h.chunk.venue & malls
+                      and "всех медиа-носителях" in h.chunk.title.lower()]
+            if bundle:
+                # При явном запросе пакета для внешних сохраняем и тарифы комплекта с радио.
+                ordered = bundle if "пакет" not in low else sorted(
+                    [h for h in pool if h in bundle or (h.chunk.kind == "price" and "пакет" in h.chunk.title.lower())],
+                    key=lambda h: h not in bundle if "экран" in low else h in bundle)
+                return (ordered + [h for h in hits if h not in ordered])[:top_k]
+        if malls and re.search(r"\bстатичн", low):
+            # «А статичные размещения есть?» — в прайсе это «брендирование статичных перекрытий». Заметки ТЦ
+            # вытесняли эти строки, и ответ сводился к экспонированию автомобиля (Pro, 29.11)
+            static = [h for h in ranked if h.chunk.kind == "price" and h.chunk.venue & malls
+                      and "статичн" in h.chunk.title.lower()]
+            if static:
+                return (static + [h for h in hits if h not in static])[:top_k]
         if budget := parse_budget(low):
+            fmt = {word for word in fmt if not word.isdigit()}
             from .price_options import fits_budget, option_cost
             # «Бюджет 30 тысяч, что можно в ВЕЕР?» — все месячные позиции не дороже бюджета
             # Цена за месяц или без срока (Бутово Молл: срок в прайсе не указан); «за 1 день» в бюджет месяца не сравниваем

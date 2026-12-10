@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .knowledge import KnowledgeBase, PriceRow, SearchHit, _CITY_TOKENS, parse_budget
 from .price_guard import _NUMBER_RE, amount_spans, extract_amounts, extract_numbers
@@ -50,6 +50,8 @@ _PRORATE = re.compile(r"(?:будет|выйдет|обойдется|получ
                        r"(?:цен|стоимост|сумм)\w*[^.!?]{0,25}пополам", re.I)
 _BUDGET_FIT = re.compile(r"(?:в рамках|в пределах|под|ваш\w*)[^.!?]{0,35}бюджет|укладыва|вписыва|"
                          r"(?:за|на)\s*\d[\d\s]*(?:₽|руб\w*)[^.!?]{0,45}возможн", re.I)
+_RECOMMENDATION = re.compile(r"\b(?:рекомендую|советую|предлагаю|можно рассмотреть|"
+                             r"(?:эти|такие) варианты подходят|подход(?:ит|ят) по (?:цене|стоимости))", re.I)
 _OVER_BUDGET = re.compile(r"не (?:укладыва|вписыва)|превыш|выше (?:бюджет|лимит)|недостат", re.I)
 
 
@@ -126,6 +128,38 @@ def properties(text: str, subject: str = "") -> set[tuple[str, object]]:
         if not re.search(r"\bне\s*$", before):
             out.add(("ориентация", "горизонтальная" if m.group().lower().startswith("гориз") else "вертикальная"))
     return out
+
+
+_TOTAL_PIXELS = re.compile(r"(?:общим\s+разрешением|общее\s+разрешение)\s*[-—:]?\s*"
+                           r"(\d{3,4})\s*[×хx]\s*(\d{3,4})\s*(?:px|пиксел\w*)", re.I)
+
+
+def correct_mixed_dimensions(kb, answer, question, hits):
+    """Исправляем смешение мм и px только по карточке того же носителя."""
+    draft = _TOTAL_PIXELS.search(answer)
+    if not draft or len(_RESOLUTION.findall(answer)) != 1:
+        return answer
+    target = scope(kb, question)
+    stated = scope(kb, answer)
+    if (len(target.venues) != 1 or len(target.formats) != 1 or target.venues != stated.venues
+            or target.formats != stated.formats):
+        return answer
+    pixels = set()
+    physical_heights = set()
+    for hit in hits:
+        if hit.chunk.kind != "faq":
+            continue
+        source = scope(kb, hit.chunk.title)
+        if source.venues != target.venues or source.formats != target.formats or not compatible(stated, source):
+            continue
+        for match in _TOTAL_PIXELS.finditer(hit.chunk.text):
+            pixels.add(match.groups())
+            physical_heights.update(re.findall(r"\d{3,4}\s*[×хx]\s*(\d{3,4})\s*мм\b", hit.chunk.text, re.I))
+    if len(pixels) == 1:
+        width, height = pixels.pop()
+        if draft[1] == width and draft[2] in physical_heights:
+            return answer[:draft.start(2)] + height + answer[draft.end(2):]
+    return answer
 
 
 def property_issues(kb: KnowledgeBase, answer: str, hits: list[SearchHit], question: str) -> list[str]:
@@ -290,7 +324,14 @@ def check_price_periods(kb: KnowledgeBase, answer: str, hits: list[SearchHit], q
     insertions = []
     bad = []
     offset = 0
+    last = Scope()
     for part, current in _scoped_parts(kb, answer, scope(kb, question)):
+        own = scope(kb, part)
+        # «экран на фуд-корте за 42 000 ₽ или медиа-куб за 68 250 ₽»: новый формат без своего места
+        # не наследует место соседней цены (Pro, 29.11). Тот же формат («…или экран за 31 500 ₽») наследует.
+        loose = (replace(current, places=frozenset()) if own.formats and not own.places
+                 and last.formats and not own.formats & last.formats else None)
+        last = current
         pos = answer.index(part, offset)
         offset = pos + len(part)
         spans = _price_spans(part)
@@ -312,6 +353,8 @@ def check_price_periods(kb: KnowledgeBase, answer: str, hits: list[SearchHit], q
             # Чужой формат с такой же суммой не подтверждает цену запрошенного экрана.
             candidates = [r for r in rows if amount == r.price_rub or amount in extract_amounts(r.notes)]
             matching = [r for r in candidates if compatible(current, scope(kb, f"{r.format}, {r.placement}"), price=True)]
+            if not matching and loose:
+                matching = [r for r in candidates if compatible(loose, scope(kb, f"{r.format}, {r.placement}"), price=True)]
             if not matching:
                 if candidates:
                     bad.append(amount)
@@ -345,7 +388,14 @@ def budget_issues(kb: KnowledgeBase, answer: str, hits: list[SearchHit], *, tota
     """
     if not any((total, placement, preparation)):
         return ""
-    positive = [s for s in _SENTENCES.split(answer) if _BUDGET_FIT.search(s) and not _OVER_BUDGET.search(s)]
+    sentences = _SENTENCES.split(answer)
+    positive = [s for s in sentences if _BUDGET_FIT.search(s) and not _OVER_BUDGET.search(s)]
+    # Цена и рекомендация могут стоять в соседних предложениях. Отдельно названный
+    # слишком дорогой носитель допустим, если бот объяснил превышение в этой фразе.
+    if total and any(_RECOMMENDATION.search(s) for s in sentences):
+        for sentence in sentences:
+            if not _OVER_BUDGET.search(sentence) and any(amount > total for amount in extract_amounts(sentence)):
+                return "общий бюджет"
     if not positive:
         return ""
     amounts = set(extract_amounts(answer))

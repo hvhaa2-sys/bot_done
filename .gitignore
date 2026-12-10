@@ -13,6 +13,7 @@ eval/results_*.csv
 data/import/
 data/watch/
 *.json
+!eval/path_e2e/places.json
 !eval/simulation/clients.json
 !eval/simulation/manager.json
 !eval/simulation/difficult_clients.json

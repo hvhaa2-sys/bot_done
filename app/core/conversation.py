@@ -107,6 +107,10 @@ def _format_search_text(kb: KnowledgeBase, text: str, format_tokens: set[str], s
         tokens = set(kb.normalize(word))
         if not tokens & format_tokens or tokens & kb._place_tokens:
             return word
+        if not selected and _FORMAT_MODIFIER.search(word) and stem(word) not in _FORMAT_SELECTION_WORDS \
+                and not _SELECTION.search(word):
+            # «А статичные размещения есть?»: другого слова о формате нет — прилагательное и есть запрос (Pro, 29.11)
+            return word
         if stem(word) in _FORMAT_SELECTION_WORDS or _FORMAT_MODIFIER.search(word):
             # Сохраняем смысл подбора, не используя слова из названий пакетов.
             if stem(word) == stem("вариант"):
@@ -232,6 +236,7 @@ class Conversation:
     clarifications: int = 0
     changed: bool = False
     multiple_venues: bool = False
+    last_answer_hidden: bool = False
     placements: tuple[Placement, ...] = ()
 
     def _placement(self) -> Placement:
@@ -260,6 +265,8 @@ class Conversation:
         state = cls()
         for turn in turns:
             state.observe(kb, turn["question"])
+            state.last_answer_hidden = (turn["status"] not in ("sent_auto", "draft_sent", "draft_edited")
+                                        and not (turn["status"] == "sandbox" and turn["decision"] == "answer"))
             # Черновик вопроса менеджеру ещё не был задан клиенту.
             if turn["status"] in ("sent_auto", "draft_sent", "draft_edited", "sandbox"):
                 reason = turn["reason"] or ""
@@ -287,6 +294,7 @@ class Conversation:
 
     def observe(self, kb: KnowledgeBase, question: str, *, additional: bool = False) -> None:
         self.changed = False
+        self.last_answer_hidden = False
         if small_talk(question):
             return
         text = canonical_query(active_request(from_translit(question)))
@@ -357,6 +365,15 @@ class Conversation:
         # «Добрый день, …в месяц»: «день» из приветствия не срок и не слово для поиска
         plain = drop_courtesy(positive)
         self._format_query = (question, _format_search_text(kb, plain, kb._format_tokens, formats))
+        # «Свободен ли экран?» ссылается на уже выбранный медиа-куб.
+        # Указание новой зоны, площадки или другого экрана меняет выбор.
+        other_screen = re.search(r"\b(?:другой|следующий|новый)\s+экран", positive)
+        if other_screen:
+            self.place = ""
+        if (formats == ["экран"] and re.search(r"медиа[ -]?куб", self.format)
+                and self.venue == previous.venue and not other_screen
+                and not any(set(kb.normalize(w)) & (kb._place_tokens - _PLACE_SKIP) for w in words if w not in formats)):
+            formats = [self.format]
         if formats:
             selected = " ".join(formats)
             if self.format and not set(kb.normalize(selected)) & set(kb.normalize(self.format)):
@@ -399,7 +416,7 @@ class Conversation:
             self.budget_ambiguous = budget.ambiguous or (self.budget_ambiguous and budget.total is None)
             if self.pending == "budget" and not budget.ambiguous and budget.total is not None:
                 self.pending = ""
-        if _NOT_TENANT_RE.search(text) or re.search(r"внешн\w* рекламодател", text):
+        if _NOT_TENANT_RE.search(text) or re.search(r"внешн\w* рекламодател|\bдля внешних\b", text):
             self.client_type = "внешние рекламодатели"
         elif not self.multiple_venues and re.search(r"\bарендатор", positive):
             self.client_type = "мы арендаторы"
@@ -411,6 +428,7 @@ class Conversation:
         elif not (venues or _OTHER_VENUES.search(text) or formats or places or position or period or season or budget or new_city
                   or _REFERS.search(text) or _BUSINESS.search(text) or _SELECTION.search(text)
                   or self.pending or comparing or _NOT_TENANT_RE.search(text)
+                  or (self.venue and re.search(r"несколько размещений|\bразмещения понравились", text))
                   or kb.matched_stop_topic(text)) and len(_WORDS.findall(plain)) > 2:
             # «Спасибо, хорошего дня» — не новая тема: вежливые слова не считаем
             self.__dict__.update(Conversation().__dict__)
@@ -426,6 +444,30 @@ class Conversation:
             items = list(self.placements)
             items[target] = current
             self.placements = tuple(items) if not self.multiple_venues and items[0] != items[1] else ()
+
+    def listed_option(self, kb, question, history):
+        """Порядок вариантов берём из последнего ответа, сведения о позиции — из актуального прайса."""
+        match = _ORDINAL.search(question)
+        if not match or not history or not self.venue or not self.format:
+            return None
+        details = re.sub(r"[^а-яё ]", " ", _ORDINAL.sub("", question.lower())).split()
+        factual = {"а", "и", "где", "именно", "висит", "находится", "расположен", "на", "сколько", "стоит",
+                   "какой", "срок", "дней", "раз", "в", "день", "показывают", "ролик", "показов", "какая", "цена"}
+        if not set(details) <= factual:
+            return None
+        from .price_guard import extract_amounts
+
+        previous = re.sub(r"\([^()]*\)", "", history[-1][1])
+        amounts = list(dict.fromkeys(extract_amounts(previous)))
+        index = {"первый": 0, "второй": 1, "третий": 2, "последний": -1}[match[0].lower().split()[0]]
+        if len(amounts) < 2 or index >= len(amounts):
+            return None
+        venue = kb._venues_in(self.venue) - _CITY_TOKENS
+        fmt = set(kb.normalize(self.format))
+        matches = [c for c in kb.chunks if c.kind == "price" and c.price == amounts[index]
+                   and c.venue & venue and c.fmt & fmt
+                   and ("для арендаторов" not in c.title.lower() or self.client_type == "мы арендаторы")]
+        return matches[0] if len(matches) == 1 else None
 
     def query(self, question: str) -> str:
         fields = (self.venue, self.city, self.format, self.place, self.period, self.client_type, self.intent)

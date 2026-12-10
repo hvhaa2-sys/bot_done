@@ -13,7 +13,7 @@ from tests.admin_client import AdminClient as TestClient
 from app import db as D
 from app.admin import create_app
 from app.channels.max_api import MaxApi, MaxError, keyboard
-from app.channels.max_bot import (AFTER_ANSWER, ASK_CONTACT, BUDGET_ASK, CLIENT_MENU, CONN_PREFIX, CONSENT_BUTTONS,
+from app.channels.max_bot import (AFTER_ANSWER, ASK_CONTACT, BUDGET_ASK, CLIENT_MENU, CONN_PREFIX, consent_buttons,
                                   CONSENT_NO, HELP, HUMAN_AGAIN, HUMAN_DONE, LEAD_ASK, LEAD_DONE, LEAD_IN_CHAT, NO_MANAGER,
                                   NOT_DELIVERED, OBSERVE_MENU, REVOKED_DONE, MaxBot, handle_queue, run_max, run_webhook)
 from app.config import ROOT, Settings
@@ -182,6 +182,7 @@ def test_rejected_price_draft_requires_manager_reply(env, mode):
     feed(bot, message("Сколько стоит лайтбокс у главного входа?"))
     row = services.db.recent_dialogs(1)[0]
     assert row["reason"].startswith("price_mismatch")
+    assert asyncio.run(services.decide_draft(row["id"], "send")) == "edit_required"
     card = to(api, MANAGER_CHAT)[-1]
     before = list(to(api, CLIENT_CHAT))
     expected = [services.assistant.holding_message] if mode == "auto" else []
@@ -861,7 +862,7 @@ def consent_ready(services, short="Чтобы передать заявку, н�
 def agree(bot, services):
     consent_ready(services)
     press(bot, "menu:lead")
-    press(bot, "consent:yes")
+    press(bot, f"consent:yes:{services.consents.text().version}")
 
 
 def contact(phone="+7 999 000-11-22", mid=None):
@@ -1003,8 +1004,8 @@ def test_ready_to_buy_asks_for_contact(env):
     consent_ready(services)
     feed(bot, message("/mode auto", MANAGER, MANAGER_CHAT))
     feed(bot, message("Хочу на месяц экран в атриуме, берём"))
-    assert to(api, CLIENT_CHAT)[-1]["buttons"] == CONSENT_BUTTONS, "сначала согласие, потом кнопка контакта"
-    press(bot, "consent:yes")
+    assert to(api, CLIENT_CHAT)[-1]["buttons"] == consent_buttons(services.consents.text().version), "сначала согласие, потом кнопка контакта"
+    press(bot, f"consent:yes:{services.consents.text().version}")
     assert to(api, CLIENT_CHAT)[-1]["text"] == LEAD_ASK and to(api, CLIENT_CHAT)[-1]["buttons"] == ASK_CONTACT
     feed(bot, contact())
     assert to(api, MANAGER_CHAT)[-1]["text"].startswith("Заявка:")
@@ -1243,7 +1244,7 @@ def test_without_filled_consent_bot_never_asks_for_contact(env):
     feed(bot, message("/mode auto", MANAGER, MANAGER_CHAT))
     before = len(to(api, MANAGER_CHAT))
     feed(bot, message("Хочу на месяц экран в атриуме, берём"))
-    assert all(m.get("buttons") not in (ASK_CONTACT, CONSENT_BUTTONS) for m in to(api, CLIENT_CHAT))
+    assert all(m.get("buttons") not in (ASK_CONTACT, consent_buttons(services.consents.text().version)) for m in to(api, CLIENT_CHAT))
     assert len(to(api, MANAGER_CHAT)) == before + 1, "готовность к заказу — один сигнал менеджеру, без второй заявки"
 
 
@@ -1253,20 +1254,20 @@ def test_consent_step_text_refusal_and_new_version(env):
     text = consent_ready(services)
     press(bot, "menu:lead")
     shown = to(api, CLIENT_CHAT)[-1]
-    assert text.short in shown["text"] and shown["buttons"] == CONSENT_BUTTONS
-    press(bot, "consent:text")
-    assert to(api, CLIENT_CHAT)[-2]["text"] == text.full and to(api, CLIENT_CHAT)[-1]["buttons"] == CONSENT_BUTTONS
-    press(bot, "consent:no")
+    assert text.short in shown["text"] and shown["buttons"] == consent_buttons(services.consents.text().version)
+    press(bot, f"consent:text:{text.version}")
+    assert to(api, CLIENT_CHAT)[-2]["text"] == text.full and to(api, CLIENT_CHAT)[-1]["buttons"] == consent_buttons(services.consents.text().version)
+    press(bot, f"consent:no:{text.version}")
     assert to(api, CLIENT_CHAT)[-1]["text"] == CONSENT_NO
     assert to(api, MANAGER_CHAT)[-1]["text"].startswith("Заявка:") and "Телефон" not in to(api, MANAGER_CHAT)[-1]["text"]
     press(bot, "menu:lead")
-    assert to(api, CLIENT_CHAT)[-1]["buttons"] == CONSENT_BUTTONS, "отказ не согласие: спрашиваем снова"
-    press(bot, "consent:yes")
+    assert to(api, CLIENT_CHAT)[-1]["buttons"] == consent_buttons(services.consents.text().version), "отказ не согласие: спрашиваем снова"
+    press(bot, f"consent:yes:{services.consents.text().version}")
     assert services.consents.given(CLIENT_CHAT, text.version)
     new = consent_ready(services, short="Чтобы передать заявку, нужен ваш контакт. Оператор: ИП Тест, г. Екатеринбург.")
     assert new.version != text.version and not services.consents.given(CLIENT_CHAT, new.version)
     press(bot, "menu:lead")
-    assert to(api, CLIENT_CHAT)[-1]["buttons"] == CONSENT_BUTTONS, "текст поменялся — нужно новое согласие"
+    assert to(api, CLIENT_CHAT)[-1]["buttons"] == consent_buttons(services.consents.text().version), "текст поменялся — нужно новое согласие"
     rows = services.db.conn.execute("SELECT * FROM consent_log").fetchall()
     assert [r["decision"] for r in rows] == ["no", "yes"] and all("Иван" not in str(dict(r)) for r in rows)
 
@@ -1280,7 +1281,7 @@ def test_revoking_consent_tells_manager_what_to_delete(env):
     assert "отозвал(а) согласие" in to(api, MANAGER_CHAT)[-1]["text"] and str(CLIENT_CHAT) in to(api, MANAGER_CHAT)[-1]["text"]
     assert not services.consents.given(CLIENT_CHAT, services.consents.text().version)
     press(bot, "menu:lead")
-    assert to(api, CLIENT_CHAT)[-1]["buttons"] == CONSENT_BUTTONS
+    assert to(api, CLIENT_CHAT)[-1]["buttons"] == consent_buttons(services.consents.text().version)
     press(bot, "consent:yes", user=MANAGER, chat=MANAGER_CHAT)
     assert api.answers[-1]["notification"] == "Это кнопка для клиентов."
 
@@ -1314,3 +1315,15 @@ def test_human_card_in_drafts_has_no_pause_line(env):
     press(bot, "menu:human")
     assert "Бот молчит" not in to(api, MANAGER_CHAT)[-1]["text"]
     assert not services.db.is_paused(CONN, CLIENT_CHAT)
+
+
+def test_regression_not_yet_booking_is_not_ready_notice(env):
+    # Живой тест 29.11: «Пока не бронируйте» в авторежиме слало менеджеру «Клиент готов к заказу»
+    services, bot, api = env
+    connect(bot)
+    services.db.set_mode('auto', connection_id=CONN)
+    feed(bot, message('Берём экран на месяц.'))
+    assert any('готов к заказу' in m['text'] for m in to(api, MANAGER_CHAT))
+    before = len(to(api, MANAGER_CHAT))
+    feed(bot, message('Пока не бронируйте, сколько стоит экран в атриуме?', user=777, chat=7770))
+    assert not any('готов к заказу' in m['text'] for m in to(api, MANAGER_CHAT)[before:])

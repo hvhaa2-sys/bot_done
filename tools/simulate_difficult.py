@@ -145,6 +145,7 @@ async def run_batch(folder: Path, inputs: Path, *, allow_api: bool = False, resu
                         "from": {"id": 100 if item["role"] == "manager" else chat_id,
                                  "is_bot": False, "first_name": "Синтетика"}})
                     await observe(message, services, conn, item["text"])
+                await services.wait_background()
                 facts = [dict(r) for r in services.db.candidates() if r["chat_id"] == chat_id]
                 report["learning"].append({**case, "candidates": facts})
         else:

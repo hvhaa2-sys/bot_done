@@ -139,7 +139,7 @@ def test_assistant_returns_to_regular_price_after_escalation(kb, question):
     reply = asyncio.run(assistant.answer(question, conversation=state))
     assert reply.decision == ANSWER and "20 000" in reply.text
     assert len(llm.calls) == 1
-    assert "ВЕЕР" not in llm.calls[0][0]
+    assert "ВЕЕР" not in llm.calls[0][1][0]["content"]
 
 
 @pytest.mark.parametrize("question", [

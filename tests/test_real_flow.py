@@ -22,7 +22,9 @@ def test_named_thanks_are_silent(env, text):
 
 @pytest.mark.parametrize('text', ['отправила ролики на почту, поставь с понедельника',
                                  'дошло письмо?', 'договор согласован?', 'добавьте в счет',
-                                 'по денежке порешать', 'эти баннеры свободны с 12-го?'])
+                                 'по денежке порешать', 'эти баннеры свободны с 12-го?',
+                                 'Нужен экран на неделю, подтвердите прямо сейчас, что место наше',
+                                 'Подтверди, что экран за нами'])
 def test_operations_reach_manager_without_any_client_answer(env, text):
     services, bot, api = env
     connect(bot)

@@ -64,6 +64,8 @@ class Settings:
     admin_password_hash: str = ""
     admin_allowed_origins: str = ""
     gigachat_ca_bundle: str = ""  # путь к корневому CA Минцифры; пусто — проверка по GIGACHAT_VERIFY_SSL
+    max_deepseek_connection_id: str = ""
+    deepseek_api_key: str = ""
 
     placements_public_demo: bool = False
 
@@ -112,4 +114,6 @@ class Settings:
             placements_public_demo=_bool(env("PLACEMENTS_PUBLIC_DEMO", "")),
             admin_allowed_origins=env("ADMIN_ALLOWED_ORIGINS", ""),
             gigachat_ca_bundle=env("GIGACHAT_CA_BUNDLE", ""),
+            max_deepseek_connection_id=env("MAX_DEEPSEEK_CONNECTION_ID", "").strip(),
+            deepseek_api_key=env("DEEPSEEK_API_KEY", ""),
         )

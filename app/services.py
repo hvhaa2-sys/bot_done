@@ -9,13 +9,17 @@ import logging
 import os
 import re
 import shutil
+import time
 from collections import deque
 from pathlib import Path
 from dataclasses import dataclass, replace
 from zoneinfo import ZoneInfo
 
+from .channels.observation import ObservationQueue
+from .core.calendar_period import SINGLE
 from .placements import Placements
-from .placements_query import calendar_reply
+from .placements_query import SALES_DATES, calendar_reply
+from .registry_reader import RegistryReader
 from .max_inbox import MaxInbox
 from .chat_names import ChatNames
 from .consent import Consents
@@ -28,12 +32,15 @@ from .core import candidates, versions
 from .core.candidate_review import NOTE_PREFIX, review_candidate
 from .core.knowledge import LEARNED_NOTES, UNSCOPED_NOTE, KnowledgeBase, format_rub, venue_tokens
 from .core.pii import mask_pd
+from .core.text import strip_invisible
 from .core.price_guard import unknown_amounts
 from .core.waits import wait_summary
 from . import db as D
 from .db import MODE_ALIASES, Database
 from .llm import make_provider
 from .llm.base import LLMProvider
+from .llm.openai_compat import OpenAICompatProvider
+from .llm.reserve import ReserveProvider, failure_text
 
 # Модели, которые можно выбрать в админке: значение поля → подпись
 MODELS = {
@@ -167,6 +174,8 @@ def apply(settings: Settings, values: dict[str, str]) -> Settings:
 class Services:
     def __init__(self, settings: Settings, llm: LLMProvider | None = None):
         self.speech = SpeechRecognizer(settings.speech_enabled, settings.speech_python)
+        socket = os.environ.get("PLACEMENT_REGISTRY_SOCKET")
+        self.calendar_reader = RegistryReader(socket) if socket else None
         self.base_settings = settings
         self.db = Database(settings.db_path)
         self.placements = Placements(settings.db_path)
@@ -174,6 +183,15 @@ class Services:
         self.settings = apply(settings, self.overrides)
         self._llm_fixed = llm is not None  # в тестах модель подменена — не пересоздаём
         self.llm = llm or make_provider(self.settings)
+        self.max_llm = None
+        if settings.max_deepseek_connection_id:
+            prefix, _, manager_id = settings.max_deepseek_connection_id.partition(":")
+            if prefix != "max" or not manager_id.isdecimal() or not settings.deepseek_api_key:
+                raise ValueError("Для DeepSeek нужны MAX_DEEPSEEK_CONNECTION_ID (max:<id>) и DEEPSEEK_API_KEY.")
+            # 20 секунд вместо 60: при сбое DeepSeek черновик готовит основная модель, менеджер не ждёт минуту
+            self.max_llm = OpenAICompatProvider("https://api.deepseek.com", settings.deepseek_api_key,
+                                                "deepseek-flash", thinking=False, timeout=20)
+        self._flash_alert = float("-inf")
         # База знаний: data/kb — черновик менеджера, бот отвечает по опубликованному снимку
         self.versions_dir = settings.db_path.parent / "kb_versions"
         # Переписка из режима наблюдения: строка на сообщение, только на этом компьютере (data/watch в .gitignore)
@@ -199,6 +217,7 @@ class Services:
         # «telegram» — __main__, «max» — run_max. Без неё ответить с сайта нельзя — админка так и скажет
         self.client_senders: dict = {}
         self.sending_dialogs: set[int] = set()
+        self.observations = ObservationQueue(self)
         self._background: set[asyncio.Task] = set()
         if self.draft_changed():  # заметки правили в Obsidian или файлы заменили, пока бот был выключен
             logging.getLogger(__name__).info(self.kb_changed("Правка файлов базы вне админки"))
@@ -226,6 +245,10 @@ class Services:
         task = asyncio.create_task(run())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+    async def wait_background(self):
+        """Дождаться сохранения извлечённых фактов перед чтением результатов симуляции."""
+        await asyncio.gather(*self._background)
 
     async def decide_draft(self, dialog_id: int, action: str, text: str = "") -> str:
         """Решение по вопросу из админки — как кнопки и ответ на карточку в мессенджере. send — отправить черновик,
@@ -262,6 +285,7 @@ class Services:
         if not await sender(conn.id, dialog["chat_id"], text):
             self.db.set_dialog_status(dialog_id, dialog["status"], answer=dialog["answer"])
             return "failed"
+        self.db.record_delivery(dialog_id)
         if not draft:
             self.in_background(self.collect_candidates(
                 source="card", connection_id=conn.id, chat_id=dialog["chat_id"], dialog_id=dialog_id,
@@ -293,15 +317,16 @@ class Services:
     def greeting_message(self) -> str:
         return self.overrides.get("greeting_message", GREETING_MESSAGE)
 
-    def _make_assistant(self) -> Assistant:
-        return Assistant(self.kb, self.llm, min_score=self.settings.retrieval_min_score,
+    def _make_assistant(self, llm: LLMProvider | None = None) -> Assistant:
+        return Assistant(self.kb, llm if llm is not None else self.llm, min_score=self.settings.retrieval_min_score,
                          confidence_threshold=self.settings.confidence_threshold,
                          holding_message=self.holding_message, greeting_message=self.greeting_message,
-                         address=self.current()["address"])
+                         address=self.current()["address"], today=lambda: self.local_now().date())
 
     async def collect_candidates(self, *, source: str, connection_id: str | None, chat_id: int | None,
                                  dialog_id: int | None, client_question: str, manager_text: str,
-                                 observation_id: int | None = None, source_message_ids: tuple[int, ...] = ()) -> int:
+                                 observation_id: int | None = None, source_message_ids: tuple[int, ...] = (),
+                                 observed_message: int | None = None) -> int:
         """Ответ менеджера клиенту → кандидаты в базу знаний. До утверждения бот их не видит.
         Возвращает, сколько кандидатов добавлено."""
         if chat_id in self.privacy.erased:
@@ -316,6 +341,9 @@ class Services:
             self.db.add_usage(self.local_now().strftime("%Y-%m-%d"), tokens)
         if chat_id in self.privacy.erased or (source == "observe" and not self.privacy.allowed(connection_id, chat_id)):
             return 0
+        if observed_message is not None and self.db.observation_context(connection_id, chat_id, observed_message) != (
+                observation_id, client_question, manager_text, source_message_ids):
+            return 0  # переписку успели исправить или удалить во время запроса к модели
         for fact in facts:
             notes = [candidates.review_note(self.kb, fact.question, fact.answer),
                      *(NOTE_PREFIX + warning for warning in
@@ -537,7 +565,7 @@ class Services:
         return Assistant(self.draft_kb(), self.llm, min_score=self.settings.retrieval_min_score,
                          confidence_threshold=self.settings.confidence_threshold,
                          holding_message=self.holding_message, greeting_message=self.greeting_message,
-                         address=self.current()["address"])
+                         address=self.current()["address"], today=lambda: self.local_now().date())
 
     async def update_settings(self, values: dict[str, str]) -> list[str]:
         """Сохранить настройки из админки и сразу применить. Возвращает ошибки."""
@@ -596,12 +624,21 @@ class Services:
         return bool(limit) and self.usage_today()[0] >= limit
 
     async def answer(self, question: str, history: list[tuple[str, str]] | None = None, last_question: str = "",
-                     conversation=None, draft: bool = False):
+                     conversation=None, draft: bool = False, *, connection_id: str | None = None):
         """Ответ ассистента для бота и тестового чата (draft — по черновику базы, для проверки в админке).
         Каждое обращение к модели учитывается; после дневного лимита модель не вызывается."""
+        question = strip_invisible(question)
         limited = self.llm_limit_reached()
         assistant = self.draft_assistant() if draft else self.assistant
-        calendar = calendar_reply(self.placements, question, history or [], self.local_now(), assistant)
+        if connection_id and not draft and self.max_llm is not None and connection_id == self.settings.max_deepseek_connection_id:
+            assistant = self._make_assistant(ReserveProvider(self.max_llm, lambda: self.llm, self._flash_failed))
+        # Реестр мест: на сервере — закрытый реестр через сокет, на стенде без сокета — свой, из этой же базы,
+        # если в нём заведены места. Пустой реестр вопрос о занятости не разбирает: его ведёт менеджер
+        registry = self.calendar_reader
+        if registry is None and await asyncio.to_thread(self.placements.places):
+            registry = self.placements
+        calendar = None if registry is None else await asyncio.to_thread(
+            calendar_reply, registry, question, history or [], self.local_now(), assistant, conversation)
         if calendar is not None:
             if conversation is not None:
                 conversation.observe(assistant.kb, question)
@@ -609,12 +646,34 @@ class Services:
             return calendar
         reply = await assistant.answer(question, history, allow_llm=not limited, last_question=last_question,
                                             conversation=conversation)
+        if (self.calendar_reader is not None and reply.is_answer and not reply.reason
+                and conversation and conversation.format and not conversation.placements
+                and not conversation.multiple_venues and not reply.text.rstrip().endswith("?")
+                and not SINGLE.search(question.casefold())
+                and re.search(r"\b(?:подробнее|интересует|понравил\w*|расскажите про)\b", question, re.I)
+                and not re.search(r"\b(?:не интересует|неинтересно|подума\w*|не хочу|не надо)\b", question, re.I)
+                and any(source.startswith("price-") for source in reply.sources)
+                and not any(a.endswith(SALES_DATES) for _, a in (history or [])[-2:])):
+            reply.text += " " + SALES_DATES
         if reply.llm_called:
             self.db.add_usage(self.local_now().strftime("%Y-%m-%d"), reply.tokens)
             if self.llm_limit_reached():
                 self.event(f"Дневной лимит модели ({self.current()['daily_llm_limit']} обращений) исчерпан — "
                            "до полуночи вопросы уходят менеджеру. Поменять: Настройки → Защита")
         return reply
+
+    def _flash_failed(self, exc: Exception) -> None:
+        """Сбой Flash — в журнал событий раз в час, чтобы причину было видно в админке."""
+        now = time.monotonic()
+        if now - self._flash_alert >= 3600:
+            self._flash_alert = now
+            self.event(f"DeepSeek Flash не ответил ({failure_text(exc)}): черновики подключения MAX "
+                       "пока готовит основная модель")
+
+    async def close_models(self) -> None:
+        await self.llm.close()
+        if self.max_llm is not None:
+            await self.max_llm.close()
 
     def sign(self, text: str) -> str:
         """Подпись менеджера под сообщением бота клиенту, если она задана в настройках."""

@@ -231,20 +231,21 @@ def test_bundle_refuses_inside_project_and_existing_folder(tmp_path, state):
 
 
 def test_final_bundle_needs_stopped_bot_and_committed_code(tmp_path, state, monkeypatch):
-    import socket
+    from unittest.mock import MagicMock
 
     root = repo(tmp_path, state)
-    with socket.socket() as free:
-        free.bind(("127.0.0.1", 0))
-        port = free.getsockname()[1]
+    port = 8111
+    socket_factory = MagicMock()
+    probe = socket_factory.return_value.__enter__.return_value
+    monkeypatch.setattr("tools.deploy.socket.socket", socket_factory)
     with pytest.raises(ValueError, match="В последнем коммите нет"):
         create_bundle(root, tmp_path / "partial", final=True, port=port)
     monkeypatch.setattr("tools.deploy.BUNDLE_CODE", ("app",))
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        with pytest.raises(ValueError, match="Бот ещё работает"):
-            create_bundle(root, tmp_path / "live", final=True, port=listener.getsockname()[1])
+    probe.connect_ex.return_value = 0
+    with pytest.raises(ValueError, match="Бот ещё работает"):
+        create_bundle(root, tmp_path / "live", final=True, port=port)
+    probe.connect_ex.assert_called_once_with(("127.0.0.1", port))
+    probe.connect_ex.return_value = 1
     assert not (tmp_path / "live").exists()
     (root / "app" / "x.py").write_text("x = 2\n")
     with pytest.raises(ValueError, match="незакоммиченные"):

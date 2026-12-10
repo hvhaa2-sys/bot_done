@@ -64,7 +64,7 @@ async def run_bot(bot, dp, services: Services) -> None:
         await bot.delete_webhook(drop_pending_updates=False)
     summary = asyncio.create_task(summary_loop(bot, services))
     try:
-        await dp.start_polling(bot, handle_signals=False, allowed_updates=dp.resolve_used_update_types())
+        await dp.start_polling(bot, handle_signals=False, handle_as_tasks=False, allowed_updates=dp.resolve_used_update_types())
     finally:
         summary.cancel()
 
@@ -160,7 +160,7 @@ async def main() -> None:
             await bot.session.close()
         if max_api:
             await max_api.close()
-        await services.llm.close()
+        await services.close_models()
         log.info("Остановлено")
 
 

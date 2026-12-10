@@ -14,18 +14,22 @@ class OpenAICompatProvider(LLMProvider):
     name = "openai"
 
     def __init__(self, base_url: str, api_key: str, model: str, project: str = "",
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None, *, thinking: bool | None = None,
+                 timeout: float = 60):
         if not base_url or not model:
             raise ValueError("Не заданы OPENAI_BASE_URL и OPENAI_MODEL")
         self.base_url, self.model = base_url.rstrip("/"), model
+        self.thinking = thinking
         headers = {"Authorization": f"Bearer {api_key}"}
         if project:
             headers["OpenAI-Project"] = project  # Yandex AI Studio: каталог, в котором считается расход
-        self.client = httpx.AsyncClient(timeout=60, headers=headers, transport=transport)
+        self.client = httpx.AsyncClient(timeout=timeout, headers=headers, transport=transport)
 
     async def complete(self, system: str, messages: list[dict]) -> str:
         body = {"model": self.model, "messages": [{"role": "system", "content": system}, *messages],
                 "temperature": 0.2, "max_tokens": 600}
+        if self.thinking is not None:
+            body["thinking"] = {"type": "enabled" if self.thinking else "disabled"}
         resp = await self.client.post(f"{self.base_url}/chat/completions", json=body)
         for delay in RETRY_DELAYS:  # перегрузка или лимит частоты — ждём и повторяем, как у GigaChat
             if resp.status_code not in _RETRY_STATUS:

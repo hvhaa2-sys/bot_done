@@ -330,3 +330,41 @@ def test_access_table_names_chats_that_wait_for_permission(env):
     env.msg("А на месяц?", 2, chat_id=888)
     assert env.db.observation_stats()["messages"] == 1
     assert "Агентство" not in json.dumps([dict(r) for r in env.db.observed_chat(CONN, 888)], ensure_ascii=False)
+
+
+def test_slow_extraction_does_not_block_messages_or_start_another_model(env, monkeypatch, caplog):
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def extract(**kwargs):
+            calls.append(kwargs["manager_text"])
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+                raise RuntimeError("ошибка тестовой модели")
+
+        async def post(mid, owner=False):
+            body = {"message_id": mid, "date": env.now, "business_connection_id": CONN, "text": str(mid),
+                    "chat": {"id": CLIENT, "type": "private"},
+                    "from": {"id": OWNER if owner else CLIENT, "is_bot": False, "first_name": "Test"}}
+            update = Update.model_validate({"update_id": mid, "business_message": body}, context={"bot": env.bot})
+            await asyncio.wait_for(env.dp.feed_update(env.bot, update), 1)
+
+        monkeypatch.setattr(env.services, "collect_candidates", extract)
+        from app.channels.observation import ObservationQueue
+        env.services.observations = ObservationQueue(env.services, limit=1)
+        await post(1)
+        await post(2, True)
+        await asyncio.wait_for(started.wait(), 1)
+        await post(3)
+        await post(4, True)
+        await post(5)
+        await post(6, True)
+        assert calls == ["2"] and env.db.observation_stats()["messages"] == 6
+        release.set()
+        await asyncio.gather(*env.services._background)
+        assert calls == ["2", "6"]
+        assert "ошибка тестовой модели" in caplog.text and "пропущено" in caplog.text
+
+    asyncio.run(run())

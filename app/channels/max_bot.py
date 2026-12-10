@@ -37,9 +37,9 @@ from ..core.assistant import R_CATALOG
 from ..core.real_flow import business_operation, mixed_request_hint, named_thanks, radio_change_request
 from ..core.conversation import Conversation
 from ..core.pii import find_phone
+from ..placements_query import BOOKING_LABEL, manager_booking_url
 from ..services import EDIT_REQUIRED_MESSAGE, Services, can_send_draft, copies_rejected_draft
-from .flow import HOLDING_SENT, cut, process_client_message
-from .observation import collect_observed
+from .flow import HOLDING_SENT, cut, human_reason, process_client_message
 from .max_api import REQUEST_CONTACT, Buttons, MaxApi, MaxError
 from .telegram_business import (MEDIA_KINDS, MessageBuffer, build_candidates_message, build_summary,
                                 collect_quietly, mode_name, short, wait_text)
@@ -78,8 +78,6 @@ NOT_DELIVERED = "Не получилось передать менеджеру. 
 LEAD_IN_CHAT = "Передал заявку менеджеру, он ответит вам здесь, в этом чате."
 # Согласие на обработку контакта (app/consent.py): отдельный шаг, кнопка контакта — только после «Согласен»
 CONSENT_ASK = "Согласны на обработку этих данных? Без согласия менеджер ответит вам здесь, в чате."
-CONSENT_BUTTONS: Buttons = [[("Согласен", "consent:yes"), ("Не согласен", "consent:no")],
-                            [("Прочитать согласие полностью", "consent:text")]]
 CONSENT_NO = "Хорошо, контакт не нужен: передал заявку менеджеру, он ответит вам здесь, в этом чате."
 REVOKED_DONE = "Принято: согласие отозвано, бот больше не попросит ваш контакт. Менеджер удалит ваши данные."
 _REVOKE_RE = re.compile(r"\b(?:отзыва\w*|отозва\w*|отозв\w*|забира\w*)\s+(?:сво\w+\s+)?согласи\w*"
@@ -95,6 +93,7 @@ _VCF_TEL_RE = re.compile(r"^TEL[^:\r\n]*:\s*([+\d][\d\s()-]{5,})", re.I | re.M)
 NO_MANAGER = "Менеджер сейчас не на связи. Напишите, пожалуйста, чуть позже."
 
 HELP = ("Команды менеджера:\n"
+        "/test — переписываться с ботом как клиент, /exit — выйти из теста\n"
         "/mode observe — наблюдение: бот не отвечает сам, пересылает вопросы вам и учится на ваших ответах\n"
         "/mode draft — черновики: ответ сначала приходит вам\n"
         "/mode auto — автоответ: бот отвечает клиенту сам\n"
@@ -113,6 +112,11 @@ def text_parts(text: str, limit: int = 3999) -> list[str]:
         parts.append(text[:end])
         text = text[end:]
     return [*parts, text]
+
+
+def consent_buttons(version: str) -> Buttons:
+    return [[("Согласен", f"consent:yes:{version}"), ("Не согласен", f"consent:no:{version}")],
+            [("Прочитать согласие полностью", f"consent:text:{version}")]]
 
 
 def draft_buttons(dialog_id: int, *, allow_send: bool = True) -> Buttons:
@@ -177,6 +181,7 @@ class MaxBot:
     def __init__(self, api: MaxApi, services: Services, me_id: int = 0):
         self.api, self.services, self.me_id = api, services, me_id
         self.buffer = MessageBuffer()
+        self.received_at: dict[tuple[str, int], dict[str, float]] = {}
         self.seen: collections.OrderedDict[str, None] = collections.OrderedDict()
         self.receipts: dict[tuple[str, int], list[dict]] = {}
         self.inbox: MaxInbox | None = None
@@ -186,6 +191,7 @@ class MaxBot:
         self.stopping = False
         self.last_send_error: dict[int, str] = {}
         self.throttled: dict[int, float] = {}
+        self.test_turns: dict[str, list[dict]] = {}
         self.last_media: dict[int, float] = {}
         self.waiting: dict[int, tuple[str, float]] = {}  # чат → чего бот ждёт после кнопки: budget или lead
         self.called: dict[int, float] = {}               # чат → когда клиент последний раз звал менеджера
@@ -238,8 +244,20 @@ class MaxBot:
             log.warning("MAX: отправка не удалась (%s)", type(exc).__name__)
             return None
 
-    async def send_card(self, chat_id: int, text: str, dialog_id: int, buttons: Buttons | None = None) -> bool:
+    async def send_card(self, chat_id: int, text: str, dialog_id: int, buttons: Buttons | None = None,
+                        *, only_with_booking: bool = False) -> bool:
         kind = "Черновик" if buttons else "Вопрос"
+        dialog = self.services.db.get_dialog(dialog_id) if dialog_id else None
+        link = ""
+        if dialog:
+            manager = self.services.db.get_connection(dialog["connection_id"])
+            if manager and self.test_active(manager):
+                text += "\nВы в тесте. Ответьте на карточку как обычно или отправьте /exit"
+            link = await manager_booking_url(self.services, dialog["question"], dialog["answer"] or "")
+            if link:
+                buttons = [*(buttons or []), [(BOOKING_LABEL, link)]]
+        if only_with_booking and not link:
+            return False
         suffix = f"\n\n{kind} #{dialog_id}. {_MAX_CARD_HINT} — ответ уйдёт клиенту."
         # Общий flow ограничивает карточки Telegram; в MAX отправляем полный текст по частям.
         text = text.rstrip()
@@ -324,6 +342,21 @@ class MaxBot:
         services = self.services
         manager = services.db.get_connection(f"{CONN_PREFIX}{user_id}")
         # Команды — менеджеру; клиенту только /start и /manager, остальное со слэшем — обычное сообщение
+        if manager and self.test_active(manager):
+            if not manager.approved or not manager.enabled or chat_id != manager.owner_chat_id:
+                return
+            link = message.get("link") or {}
+            if link.get("type") == "reply" and _CARD_ID_RE.search((link.get("message") or {}).get("text") or ""):
+                await self.on_manager_message(message, manager, chat_id, text)
+                return
+            command = text.strip().lower() if not message.get("link") else ""
+            if command in ("/exit", "/test off", "/test", "/test reset"):
+                await self.on_command(text, sender, chat_id, manager)
+            elif command.startswith("/"):
+                await self.send(chat_id, "Вы в тестовом чате. /test — начать заново, /exit — выйти.")
+            else:
+                await self.test_answer(manager, chat_id, text)
+            return
         if text.startswith("/") and (manager or text.split()[0].split("@")[0].lower() in ("/start", "/manager")):
             await self.on_command(text, sender, chat_id, manager)
             return
@@ -404,11 +437,13 @@ class MaxBot:
             await self.show_media(conn.owner_chat_id, body)
 
         key = (conn.id, chat_id)
+        self.received_at.setdefault(key, {})[body.get("mid")] = (message.get("timestamp") or time.time() * 1000) / 1000
         self.buffer.parts.setdefault(key, []).append((body.get("mid"), text))
         self.buffer.names[key] = client
         delay = float(services.current()["merge_seconds"])
         if delay <= 0 or self.stopping:
-            await self.answer_client(conn.id, chat_id, self.buffer.take(key), self.buffer.names.pop(key, ""))
+            await self.answer_client(conn.id, chat_id, self.buffer.take(key), self.buffer.names.pop(key, ""),
+                                     received_at=min(self.received_at.pop(key).values()))
             return
         # Клиент ещё печатает: ждём паузу и отвечаем на всё разом
         if (old := self.buffer.timers.pop(key, None)) is not None:
@@ -430,6 +465,7 @@ class MaxBot:
         key = (conn.id if conn else "", update.get("chat_id"))
         if key in self.buffer.parts:
             self.buffer.parts[key] = [(mid, t) for mid, t in self.buffer.parts[key] if mid != update.get("message_id")]
+            self.received_at.get(key, {}).pop(update.get("message_id"), None)
             # Удалённое сообщение не должно вернуться из SQLite после аварии до склейки.
             for receipt in list(self.receipts.get(key, [])):
                 if ((receipt.get("message") or {}).get("body") or {}).get("mid") == update.get("message_id"):
@@ -438,6 +474,7 @@ class MaxBot:
                     self.receipts[key].remove(receipt)
             if not self.buffer.parts[key]:
                 self.buffer.parts.pop(key)
+                self.received_at.pop(key, None)
                 self.buffer.names.pop(key, None)
                 self.receipts.pop(key, None)
                 if (timer := self.buffer.timers.pop(key, None)) is not None:
@@ -456,12 +493,13 @@ class MaxBot:
 
     async def flush_key(self, key: tuple[str, int]) -> None:
         text, client = self.buffer.take(key), self.buffer.names.pop(key, "")
+        received_at = min(self.received_at.pop(key, {}).values(), default=None)
         receipts = self.receipts.pop(key, [])
         task = asyncio.current_task()
         self.answer_tasks.add(task)
         try:
             if text:
-                await self.answer_client(*key, text, client)
+                await self.answer_client(*key, text, client, received_at=received_at)
             if self.inbox:
                 for update in receipts:
                     self.inbox.complete(update)
@@ -486,11 +524,13 @@ class MaxBot:
             await asyncio.gather(*self.answer_tasks)
 
 
-    async def answer_client(self, connection_id: str, chat_id: int, text: str, client: str = "") -> None:
+    async def answer_client(self, connection_id: str, chat_id: int, text: str, client: str = "", *,
+                            received_at: float | None = None) -> None:
         async with self.services.chat_lock(connection_id, chat_id):
-            await self._answer_client(connection_id, chat_id, text, client)
+            await self._answer_client(connection_id, chat_id, text, client, received_at=received_at)
 
-    async def _answer_client(self, connection_id: str, chat_id: int, text: str, client: str) -> None:
+    async def _answer_client(self, connection_id: str, chat_id: int, text: str, client: str, *,
+                             received_at: float | None = None) -> None:
         services = self.services
         conn = services.db.get_connection(connection_id)
         if not conn or not conn.enabled or not conn.approved or conn.mode == "off" or chat_id in services.privacy.erased:
@@ -517,7 +557,15 @@ class MaxBot:
                 log.exception("MAX: не удалось подготовить справку для карточки")
             await self.relay(conn, chat_id, {"body": {"text": text}}, client, hint=hint)
             return
-        out = await process_client_message(services, conn, chat_id, text, client)
+        out = await process_client_message(services, conn, chat_id, text, client,
+                                           current_connection=lambda: active_connection(services),
+                                           received_at=received_at if received_at is not None else time.time())
+        current = active_connection(services)
+        if not current or current.id != conn.id or current.mode == "off" or chat_id in services.privacy.erased:
+            return
+        if current.mode == D.OBSERVE:
+            await self.relay(current, chat_id, {"body": {"text": text}}, client)
+            return
         outcome = ("бот ответил сам" if out.to_client and not out.to_manager
                    else "клиенту «Уточню и вернусь», вопрос — менеджеру" if out.to_client
                    else "черновик менеджеру" if out.with_buttons
@@ -534,11 +582,15 @@ class MaxBot:
         if out.to_client:
             # Под ответом бота — выход к человеку; под «Уточню и вернусь» нет: менеджер и так получил вопрос
             sent = await self.send(chat_id, out.to_client, None if out.to_manager else AFTER_ANSWER)
+            if sent and out.dialog_id and not out.to_manager:
+                services.db.record_delivery(out.dialog_id)
             if not sent and out.dialog_id and not out.to_manager:
                 # Автоответ не дошёл — вопрос забирает менеджер
                 services.db.set_dialog_status(out.dialog_id, D.ESCALATED)
                 await self.send_card(conn.owner_chat_id, f"Не получилось отправить ответ клиенту {client} через MAX.\n\n"
                                                         f"Вопрос клиента:\n«{text}»", out.dialog_id)
+        if sent and not out.to_manager and not out.notice:
+            await self.send_card(conn.owner_chat_id, f"{client} спрашивает о размещении:\n«{text}»", out.dialog_id, only_with_booking=True)
         if out.notice and sent:
             await self.send_card(conn.owner_chat_id, out.notice.replace(cut(text), text), out.dialog_id)
             # Клиент готов к заказу — самое время попросить контакт; менеджер уже получил сигнал
@@ -573,7 +625,7 @@ class MaxBot:
             self.waiting[chat_id] = ("lead", time.time())
             await self.send(chat_id, services.sign(LEAD_ASK), ASK_CONTACT)
             return
-        await self.send(chat_id, f"{text.short}\n\n{CONSENT_ASK}", CONSENT_BUTTONS)
+        await self.send(chat_id, f"{text.short}\n\n{CONSENT_ASK}", consent_buttons(text.version))
 
     async def on_consent(self, callback_id: str, choice: str, user: dict, message: dict) -> None:
         """Кнопки шага согласия. Решение пишется с версией текста; «Не согласен» — заявка без контакта."""
@@ -585,14 +637,20 @@ class MaxBot:
             await self.answer(callback_id, "Это кнопка для клиентов.")
             return
         text = services.consents.text()
-        if not conn or not text.ready:
+        if not conn or conn.mode in D.SILENT_MODES or not text.ready or chat_id in services.privacy.erased:
             await self.answer(callback_id, "Кнопка устарела.")
+            return
+        choice, _, shown_version = choice.partition(":")
+        if shown_version != text.version:
+            self.waiting.pop(chat_id, None)
+            await self.answer(callback_id, "Проверьте актуальный текст согласия.")
+            await self.send(chat_id, f"{text.short}\n\n{CONSENT_ASK}", consent_buttons(text.version))
             return
         client = user_name(user)
         if choice == "text":
             await self.answer(callback_id, "Текст согласия")
             await self.send(chat_id, text.full)
-            await self.send(chat_id, CONSENT_ASK, CONSENT_BUTTONS)
+            await self.send(chat_id, CONSENT_ASK, consent_buttons(text.version))
         elif choice == "yes":
             services.consents.record(chat_id, consent.YES, text.version)
             services.event("MAX: клиент дал согласие на обработку контакта")
@@ -775,6 +833,20 @@ class MaxBot:
                 await self.greet(chat_id)
             elif manager is not None:
                 await self.send(chat_id, "Запрос ждёт разрешения администратора: админка → Обзор → Подключения.")
+        elif command in ("/test", "/exit"):
+            if chat_id != manager.owner_chat_id or not manager.enabled:
+                return
+            async with services.chat_lock("max-test", chat_id):
+                self.test_turns.pop(manager.id, None)
+                key = "max-test:" + manager.id
+                if command == "/exit" or args.strip().lower() == "off":
+                    services.db.delete_settings([key, key + ":last"])
+                    await self.send(chat_id, "Тест завершён. Вы снова в чате менеджера.")
+                else:
+                    services.db.set_settings({key: "1", key + ":last": str(time.time())})
+                    await self.send(chat_id, "Тестовый чат. Напишите вопрос как клиент. "
+                                         "Попробуйте «Можно флаги №8 в ВЕЕР на 17–19 декабря?».\n"
+                                         "/test — новый разговор, /exit — вернуться к работе.")
         elif command == "/mode":
             mode = args.strip().lower()
             mode = D.MODE_ALIASES.get(mode, mode)  # «/mode watch» — прежнее имя наблюдения
@@ -797,6 +869,50 @@ class MaxBot:
                             else "Пауз не было — бот и так отвечает.")
         else:
             await self.send(chat_id, HELP)
+
+    def test_active(self, manager):
+        key = "max-test:" + manager.id
+        settings = self.services.db.get_settings()
+        if settings.get(key) != "1":
+            return False
+        try:
+            if time.time() - float(settings.get(key + ":last", 0)) < 30 * 60:
+                return True
+        except ValueError:
+            pass
+        self.services.db.delete_settings([key, key + ":last"])
+        self.test_turns.pop(manager.id, None)
+        return False
+
+    async def test_answer(self, manager, chat_id, text):
+        services = self.services
+        async with services.chat_lock("max-test", chat_id):
+            if not self.test_active(manager):
+                return
+            services.db.set_settings({"max-test:" + manager.id + ":last": str(time.time())})
+            if not text or len(text) > 4000:
+                await self.send(chat_id, "Для теста напишите текстовый вопрос длиной до 4000 символов.")
+                return
+            turns = self.test_turns.setdefault(manager.id, [])
+            history = [(r["question"], r["answer"]) for r in turns if r["decision"] == "answer"][-3:]
+            context = Conversation.replay(services.kb, turns)
+            reply = await services.answer(text, history, conversation=context, connection_id=manager.id)
+            current = services.db.get_connection(manager.id)
+            if not current or not current.enabled or not current.approved or current.owner_chat_id != chat_id:
+                return
+            turns.append(dict(question=text, answer=reply.text, decision=reply.decision, reason=reply.reason, status=D.SANDBOX))
+            del turns[:-12]
+            if reply.decision == "skip":
+                answer = "На такое сообщение бот обычно не отвечает."
+            elif reply.is_answer:
+                answer = reply.text
+            elif not reply.text or reply.text == services.assistant.holding_message:
+                answer = (f"В рабочем чате вопрос перешёл бы менеджеру: {human_reason(reply.reason or '')}. "
+                          f"Клиенту в авторежиме бот написал бы только «{services.assistant.holding_message}»")
+            else:
+                answer = (f"В рабочем чате вопрос перешёл бы менеджеру: {human_reason(reply.reason or '')}. "
+                          f"Клиент этот текст не увидит, это черновик в карточке менеджера:\n\n{reply.text}")
+            await self.send(chat_id, "Тест · " + answer)
 
     async def register_manager(self, sender: dict, chat_id: int) -> None:
         services, user_id = self.services, sender["user_id"]
@@ -876,6 +992,7 @@ class MaxBot:
         finally:
             services.sending_dialogs.discard(dialog["id"])
         if sent:
+            services.db.record_delivery(dialog["id"])
             previous = dialog["answer"] if dialog["status"] == D.DRAFT_EDITED else ""
             services.db.set_dialog_status(dialog["id"], D.DRAFT_EDITED,
                                          answer="\n".join(filter(None, (previous, text or "[файл]"))))
@@ -922,19 +1039,19 @@ class MaxBot:
         await self.send(chat_id, "Отправлено клиенту.")
         # Ответ на старую карточку после нового вопроса нельзя сопоставить по порядку сообщений
         if text and new and latest and latest["id"] == dialog["id"]:
-            services.in_background(self.collect_observed_locked(manager.id, client_chat, message_seq(sent)))
+            services.observations.put(manager.id, client_chat, message_seq(sent))
 
         return True
-
-    async def collect_observed_locked(self, connection_id: str, chat_id: int, message_id: int) -> None:
-        async with self.services.chat_lock(connection_id, chat_id):
-            await collect_observed(self.services, connection_id, chat_id, message_id)
 
     async def on_callback(self, callback: dict, message: dict) -> None:
         payload, callback_id = callback.get("payload") or "", callback.get("callback_id") or ""
         user_id = (callback.get("user") or {}).get("user_id")
         action, _, rest = payload.partition(":")
         services = self.services
+        manager = services.db.get_connection(f"{CONN_PREFIX}{user_id}")
+        if manager and self.test_active(manager) and action not in {"send", "skip", "flag", "cand"}:
+            await self.answer(callback_id, "Вы в тесте. Для работы с карточкой отправьте /exit.")
+            return
         if action == "cand":
             await self.on_candidate(callback_id, user_id, rest)
             return
@@ -975,7 +1092,9 @@ class MaxBot:
                 finally:
                     services.sending_dialogs.discard(dialog["id"])
                 note = "Отправлено клиенту." if ok else "Не отправлено: нет связи с MAX. Попробуйте ещё раз."
-                if not ok:  # вернуть черновик: менеджер сможет нажать ещё раз
+                if ok:
+                    services.db.record_delivery(dialog["id"])
+                else:  # вернуть черновик: менеджер сможет нажать ещё раз
                     services.db.set_dialog_status(dialog["id"], dialog["status"])
         if not claimed:
             await self.answer(callback_id, "Черновик уже обработан.")

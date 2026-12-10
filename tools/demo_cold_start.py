@@ -84,7 +84,7 @@ class OfflineLLM(LLMProvider):
             text = messages[-1]["content"]
             facts = [{"question": q, "answer": a} for d in DIALOGS if d.manager in text for q, a in d.offline_facts]
             return json.dumps({"facts": facts}, ensure_ascii=False)
-        if "Ответ:" not in system:
+        if not any("Ответ:" in source for source in json.loads(messages[0]["content"])["sources"]):
             return json.dumps({"answer": "", "confidence": 0.2, "needs_manager": True}, ensure_ascii=False)
         reply = json.loads(await self.mock.complete(system, messages))
         reply["answer"] = reply["answer"].split("\n\n", 1)[0]  # заглушка берёт блок контекста целиком

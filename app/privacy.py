@@ -77,6 +77,7 @@ class ChatPrivacy:
                     "DELETE FROM client_sources WHERE chat_id=?",
                     "DELETE FROM max_inbox WHERE chat_id=?",
                     "DELETE FROM max_delivery WHERE chat_id=?",
+                    "DELETE FROM telegram_inbox WHERE chat_id=?",
                     "DELETE FROM observation_access WHERE chat_id=?",
                 ):
                     count += self.conn.execute(sql, (chat_id,)).rowcount

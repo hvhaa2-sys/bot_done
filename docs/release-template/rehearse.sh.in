@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+umask 077
+folder=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+tag=${folder##*/}
+base=@BASE_TAG@
+cd /opt/buff-bots
+exec 9>/opt/buff-bots/sales-deploy.lock
+flock -x -w 10 9
+test "$(docker compose ps sales --format '{{.Image}}')" = "@IMAGE@:$base"
+if [ -s "$folder/before.sha256" ]; then
+  docker compose exec -T -w /app sales sha256sum --status -c - < "$folder/before.sha256"
+fi
+docker compose exec -T -w /app sales sh -ec 'while IFS= read -r p; do test ! -e "$p" && test ! -L "$p" || exit 1; done' < "$folder/before.absent"
+docker build --network none -t "@IMAGE@:$tag" "$folder" > "$folder/build.log" 2>&1
+if [ -s "$folder/after.sha256" ]; then
+  docker run -i --rm --network none --entrypoint sh "@IMAGE@:$tag" -c 'cd /app && sha256sum --status -c -' < "$folder/after.sha256"
+fi
+docker run -i --rm --network none --entrypoint sh "@IMAGE@:$tag" -ec 'cd /app; while IFS= read -r p; do test ! -e "$p" && test ! -L "$p" || exit 1; done' < "$folder/after.absent"
+check=$(mktemp -d "$folder/check-XXXXXXXX")
+trap 'rm -rf -- "$check"' EXIT
+mkdir "$check/data"
+python3 - "$check/data" <<'PY'
+import sqlite3,sys,shutil
+from pathlib import Path
+dst=Path(sys.argv[1]); src=Path('sales/data')
+with sqlite3.connect('file:sales/data/app.db?mode=ro',uri=True) as db, sqlite3.connect(dst/'app.db') as copy:
+    db.backup(copy)
+    assert copy.execute('pragma integrity_check').fetchone()==('ok',)
+for name in ('kb','kb_versions'):shutil.copytree(src/name,dst/name)
+PY
+chown -R 10001:10001 "$check"
+docker run --init --rm --network none --read-only --tmpfs /tmp -e PYTHONPATH=/app -e LLM_PROVIDER=mock \
+  -v "$check/data:/app/data" -v "$folder/smoke.py:/smoke.py:ro" --entrypoint python "@IMAGE@:$tag" /smoke.py
+touch "$folder/rehearsal.ok"

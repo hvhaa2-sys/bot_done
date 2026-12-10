@@ -115,10 +115,10 @@ class GreetingLLM(LLMProvider):
     name = "fake"
 
     def __init__(self):
-        self.systems = []
+        self.parameters = []
 
     async def complete(self, system, messages):
-        self.systems.append(system)
+        self.parameters.append(json.loads(messages[0]["content"])["parameters"])
         return json.dumps({"answer": "Добрый день, экран в атриуме ВЕЕР Молл стоит 31 500 ₽.", "confidence": 1,
                            "needs_manager": False}, ensure_ascii=False)
 
@@ -129,4 +129,4 @@ def test_greeting_answer_reaches_client_and_prompt_has_right_period():
     reply = asyncio.run(Assistant(kb, llm, min_score=0).answer("Добрый день, сколько экран в атриуме веер в месяц?",
                                                                 conversation=Conversation()))
     assert reply.is_answer, reply.reason  # раньше: period_mismatch — «день» из приветствия считался сроком цены
-    assert "срок: месяц" in llm.systems[0] and "срок: день" not in llm.systems[0]
+    assert "срок: месяц" in llm.parameters[0] and "срок: день" not in llm.parameters[0]
