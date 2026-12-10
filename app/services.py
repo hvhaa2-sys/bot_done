@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import time
 from collections import deque
 from pathlib import Path
 from dataclasses import dataclass, replace
@@ -30,12 +31,15 @@ from .core import candidates, versions
 from .core.candidate_review import NOTE_PREFIX, review_candidate
 from .core.knowledge import LEARNED_NOTES, UNSCOPED_NOTE, KnowledgeBase, format_rub, venue_tokens
 from .core.pii import mask_pd
+from .core.text import strip_invisible
 from .core.price_guard import unknown_amounts
 from .core.waits import wait_summary
 from . import db as D
 from .db import MODE_ALIASES, Database
 from .llm import make_provider
 from .llm.base import LLMProvider
+from .llm.openai_compat import OpenAICompatProvider
+from .llm.reserve import ReserveProvider, failure_text
 
 # Модели, которые можно выбрать в админке: значение поля → подпись
 MODELS = {
@@ -177,6 +181,15 @@ class Services:
         self.settings = apply(settings, self.overrides)
         self._llm_fixed = llm is not None  # в тестах модель подменена — не пересоздаём
         self.llm = llm or make_provider(self.settings)
+        self.max_llm = None
+        if settings.max_deepseek_connection_id:
+            prefix, _, manager_id = settings.max_deepseek_connection_id.partition(":")
+            if prefix != "max" or not manager_id.isdecimal() or not settings.deepseek_api_key:
+                raise ValueError("Для DeepSeek нужны MAX_DEEPSEEK_CONNECTION_ID (max:<id>) и DEEPSEEK_API_KEY.")
+            # 20 секунд вместо 60: при сбое DeepSeek черновик готовит основная модель, менеджер не ждёт минуту
+            self.max_llm = OpenAICompatProvider("https://api.deepseek.com", settings.deepseek_api_key,
+                                                "deepseek-flash", thinking=False, timeout=20)
+        self._flash_alert = float("-inf")
         # База знаний: data/kb — черновик менеджера, бот отвечает по опубликованному снимку
         self.versions_dir = settings.db_path.parent / "kb_versions"
         # Переписка из режима наблюдения: строка на сообщение, только на этом компьютере (data/watch в .gitignore)
@@ -302,8 +315,8 @@ class Services:
     def greeting_message(self) -> str:
         return self.overrides.get("greeting_message", GREETING_MESSAGE)
 
-    def _make_assistant(self) -> Assistant:
-        return Assistant(self.kb, self.llm, min_score=self.settings.retrieval_min_score,
+    def _make_assistant(self, llm: LLMProvider | None = None) -> Assistant:
+        return Assistant(self.kb, llm if llm is not None else self.llm, min_score=self.settings.retrieval_min_score,
                          confidence_threshold=self.settings.confidence_threshold,
                          holding_message=self.holding_message, greeting_message=self.greeting_message,
                          address=self.current()["address"], today=lambda: self.local_now().date())
@@ -609,11 +622,14 @@ class Services:
         return bool(limit) and self.usage_today()[0] >= limit
 
     async def answer(self, question: str, history: list[tuple[str, str]] | None = None, last_question: str = "",
-                     conversation=None, draft: bool = False):
+                     conversation=None, draft: bool = False, *, connection_id: str | None = None):
         """Ответ ассистента для бота и тестового чата (draft — по черновику базы, для проверки в админке).
         Каждое обращение к модели учитывается; после дневного лимита модель не вызывается."""
+        question = strip_invisible(question)
         limited = self.llm_limit_reached()
         assistant = self.draft_assistant() if draft else self.assistant
+        if connection_id and not draft and self.max_llm is not None and connection_id == self.settings.max_deepseek_connection_id:
+            assistant = self._make_assistant(ReserveProvider(self.max_llm, lambda: self.llm, self._flash_failed))
         if self.calendar_reader is not None:
             calendar = await asyncio.to_thread(calendar_reply, self.calendar_reader, question, history or [],
                                                self.local_now(), assistant, conversation)
@@ -639,6 +655,19 @@ class Services:
                 self.event(f"Дневной лимит модели ({self.current()['daily_llm_limit']} обращений) исчерпан — "
                            "до полуночи вопросы уходят менеджеру. Поменять: Настройки → Защита")
         return reply
+
+    def _flash_failed(self, exc: Exception) -> None:
+        """Сбой Flash — в журнал событий раз в час, чтобы причину было видно в админке."""
+        now = time.monotonic()
+        if now - self._flash_alert >= 3600:
+            self._flash_alert = now
+            self.event(f"DeepSeek Flash не ответил ({failure_text(exc)}): черновики подключения MAX "
+                       "пока готовит основная модель")
+
+    async def close_models(self) -> None:
+        await self.llm.close()
+        if self.max_llm is not None:
+            await self.max_llm.close()
 
     def sign(self, text: str) -> str:
         """Подпись менеджера под сообщением бота клиенту, если она задана в настройках."""

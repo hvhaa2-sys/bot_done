@@ -1,4 +1,8 @@
+import asyncio
+import json
 from datetime import datetime
+
+import httpx
 
 from app.channels.max_api import keyboard
 from app.placements import Placements
@@ -49,6 +53,88 @@ def test_personal_chat_reads_live_calendar_without_customer_or_sales_writes(tmp_
     mx.feed(bot, mx.message("/manager", 404, 4040))
     mx.feed(bot, mx.message("/test", 404, 4040))
     assert "ждёт" in mx.to(api, 4040)[-1]["text"]
+
+
+def test_flash_routes_only_selected_max_connection(tmp_path, monkeypatch):
+    question = "Какие требования к макету?"
+    requests = []
+    default_calls = []
+    monkeypatch.setenv("MAX_DEEPSEEK_CONNECTION_ID", mx.CONN)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    services, bot, api = mx.env.__wrapped__(tmp_path)
+    complete_default = services.llm.complete
+
+    async def default_model(system, messages):
+        default_calls.append(messages)
+        return await complete_default(system, messages)
+
+    def flash_model(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps({
+                "answer": "Макет нужен в PDF.", "confidence": 1, "needs_manager": False,
+            })}}],
+            "usage": {"total_tokens": 23},
+        })
+
+    monkeypatch.setattr(services.llm, "complete", default_model)
+    headers = dict(services.max_llm.client.headers)
+    asyncio.run(services.max_llm.close())
+    services.max_llm.client = httpx.AsyncClient(headers=headers, transport=httpx.MockTransport(flash_model))
+    try:
+        mx.connect(bot)
+        mx.feed(bot, mx.message(question))
+        assert len(requests) == 1 and not default_calls
+        assert "Макет нужен в PDF." in mx.to(api, mx.MANAGER_CHAT)[-1]["text"]
+        assert not mx.to(api, mx.CLIENT_CHAT)
+        mx.feed(bot, mx.message("/test", mx.MANAGER, mx.MANAGER_CHAT))
+        mx.feed(bot, mx.message(question, mx.MANAGER, mx.MANAGER_CHAT))
+        assert len(requests) == 2 and not default_calls
+        assert mx.to(api, mx.MANAGER_CHAT)[-1]["text"].startswith("Тест · ")
+        asyncio.run(services.answer(question))
+        asyncio.run(services.answer(question, connection_id="max:999"))
+        asyncio.run(services.answer(question, connection_id="telegram-999"))
+        assert len(requests) == 2 and len(default_calls) == 3
+        asyncio.run(services.answer(question, connection_id=mx.CONN, draft=True))  # проверка черновика базы в админке
+        assert len(requests) == 2 and len(default_calls) == 4
+        assert str(requests[0].url) == "https://api.deepseek.com/chat/completions"
+        assert requests[0].headers["authorization"] == "Bearer test-key"
+        body = json.loads(requests[0].content)
+        assert body["model"] == "deepseek-flash" and body["thinking"] == {"type": "disabled"}
+    finally:
+        asyncio.run(services.close_models())
+
+
+def test_flash_failure_falls_back_to_main_model_in_drafts(tmp_path, monkeypatch):
+    """Кончились деньги на DeepSeek: черновик готовит основная модель, клиенту по-прежнему ничего не уходит."""
+    monkeypatch.setenv("MAX_DEEPSEEK_CONNECTION_ID", mx.CONN)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    services, bot, api = mx.env.__wrapped__(tmp_path)
+    requests, default_calls = [], []
+
+    async def default_model(system, messages):
+        default_calls.append(messages)
+        return json.dumps({"answer": "Макет нужен в PDF.", "confidence": 1, "needs_manager": False})
+
+    def no_money(request):
+        requests.append(request)
+        return httpx.Response(402, json={"error": {"message": "Insufficient Balance"}})
+
+    monkeypatch.setattr(services.llm, "complete", default_model)
+    asyncio.run(services.max_llm.close())
+    services.max_llm.client = httpx.AsyncClient(transport=httpx.MockTransport(no_money))
+    try:
+        mx.connect(bot)
+        mx.feed(bot, mx.message("Какие требования к макету?"))
+        mx.feed(bot, mx.message("А к ролику какие требования?"))
+        assert len(requests) == 2 and len(default_calls) == 2
+        card = mx.to(api, mx.MANAGER_CHAT)[-1]["text"]
+        assert "Черновик ответа" in card and "PDF" in card
+        assert not mx.to(api, mx.CLIENT_CHAT)
+        alerts = [text for _, text in services.events if "DeepSeek" in text]
+        assert len(alerts) == 1 and "закончились деньги" in alerts[0]
+    finally:
+        asyncio.run(services.close_models())
 
 
 def test_both_channels_provide_booking_button_only_to_manager(tmp_path, monkeypatch):

@@ -50,6 +50,9 @@ REASONS = {
     "calendar_ambiguous": "по календарю не понять, какое место проверить",
     "calendar_unlisted": "этого места нет в календаре — занятость проверяет менеджер",
     "unverified_availability": "модель назвала доступные даты без сверки с календарём",
+    "unverified_link": "в черновике ссылка, которой нет в базе",
+    "unverified_contact": "в черновике телефон, почта, ссылка или реквизиты, которых нет в базе",
+    "off_script": "в черновике то, чего нет в базе: «бесплатно», «лучшие», слова о конкурентах или о себе как о модели",
     "calendar_unverified": "календарь на эти даты не сверен — занятость подтверждает менеджер",
     "calendar_unavailable": "календарь мест сейчас недоступен",
     "calendar_place": "нужно уточнить рекламное место",
@@ -91,7 +94,7 @@ async def process_client_message(services: Services, conn: Connection, chat_id: 
                                        "Ответьте сами или снимите паузу: /resume"))
     history = services.db.chat_history(conn.id, chat_id)
     conversation = Conversation.replay(services.kb, services.db.conversation_turns(conn.id, chat_id))
-    reply = await services.answer(text, history, conversation=conversation)
+    reply = await services.answer(text, history, conversation=conversation, connection_id=conn.id)
     # Смена режима или маршрута во время генерации действует до записи ответа в журнал.
     current = current_connection() if current_connection else services.db.get_connection(conn.id)
     if not current or current.id != conn.id or not current.enabled or not current.approved or current.mode in D.SILENT_MODES:

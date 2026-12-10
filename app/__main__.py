@@ -160,7 +160,7 @@ async def main() -> None:
             await bot.session.close()
         if max_api:
             await max_api.close()
-        await services.llm.close()
+        await services.close_models()
         log.info("Остановлено")
 
 

@@ -334,3 +334,31 @@ def test_take_it_after_cube_goes_to_manager_not_confirmed_by_bot(kb):
     result = asyncio.run(Assistant(kb, FakeLLM([answer]), today=lambda: date(2026, 11, 29)).answer(
         "Берём!", history, conversation=state))
     assert result.decision == "escalate" and result.reason == "order_talk"
+
+
+@pytest.mark.parametrize(("question", "prior"), [
+    ("Хочу разместить рекламу в ВЕЕР Молле. Какие у вас есть экраны?", []),
+    ("А какие экраны есть?", [("Интересует реклама в ВЕЕР Молле", "Какой формат интересует?")]),
+    ("Какие экраны есть в ВЕЕР Молле?", []),
+])
+def test_veer_screen_list_uses_individual_price_rows(kb, question, prior):
+    model = FakeLLM(['{"answer":"Экраны стоят 111 000 ₽ в месяц.", "confidence":1, "needs_manager":false}'])
+    reply = asyncio.run(Assistant(kb, model).answer(question, prior))
+    assert reply.is_answer and not model.calls
+    assert len(reply.sources) == 5
+    for fragment in ("центральный вход", "центральный атриум", "фуд-корт", "медиа-куб", "терминалах",
+                     "31 500", "37 800", "42 000", "50 400", "68 250", "81 900", "17 325", "20 790"):
+        assert fragment in reply.text
+    assert "111 000" not in reply.text and "129 500" not in reply.text
+
+
+@pytest.mark.parametrize("question", [
+    "Какие экраны есть в ВЕЕР Молле на фуд-корте?",
+    "Хочу рекламу в ВЕЕР Молле до 50 000. Какие у вас есть экраны?",
+    "Какие экраны есть в ВЕЕР Молле? Сколько стоит пакет на всех сразу?",
+    "Какие требования к ролику для экрана ВЕЕР?",
+    "Какие у вас есть экраны?",
+])
+def test_veer_screen_list_keeps_question_constraints(kb, question):
+    reply = asyncio.run(Assistant(kb, FakeLLM([])).answer(question, allow_llm=False))
+    assert reply.reason != "screen_list"

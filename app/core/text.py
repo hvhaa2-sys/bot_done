@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from functools import lru_cache
 
 import snowballstemmer
@@ -85,6 +86,12 @@ _MIXED_WORD_RE = re.compile(r"\b(?=\w*[а-яё])(?=\w*[a-z])\w+\b", re.IGNORECAS
 
 # Буквы без двойника: «Минimаlный» — i, m, l меняем по звучанию, раз слово всё равно русское
 _LATIN_SOUND = str.maketrans("abdefgiklmnorstuvzBDFGILNSUVZ", "абдефгиклмнорстувзБДФГИЛНСУВЗ")
+
+
+def strip_invisible(text: str) -> str:
+    """Убрать невидимые символы форматирования (U+200B, мягкий перенос, метки направления, BOM).
+    Они рвут слово: «ски\u200bдка» проходила мимо стоп-темы, «свобо\u200bден» — мимо вопроса о занятости."""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 
 def fix_mixed_script(text: str) -> str:

@@ -896,7 +896,7 @@ class MaxBot:
             turns = self.test_turns.setdefault(manager.id, [])
             history = [(r["question"], r["answer"]) for r in turns if r["decision"] == "answer"][-3:]
             context = Conversation.replay(services.kb, turns)
-            reply = await services.answer(text, history, conversation=context)
+            reply = await services.answer(text, history, conversation=context, connection_id=manager.id)
             current = services.db.get_connection(manager.id)
             if not current or not current.enabled or not current.approved or current.owner_chat_id != chat_id:
                 return
