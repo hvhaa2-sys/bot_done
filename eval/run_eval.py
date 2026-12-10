@@ -73,13 +73,14 @@ def parse_target(spec: str, settings: Settings) -> tuple[str, Settings]:
 
 
 async def evaluate(label: str, settings: Settings, questions: list[dict],
-                   progress=None, *, llm=None, kb=None) -> tuple[dict, list[dict]]:
-    """progress(сделано, всего) — необязательный колбэк, им пользуется админка."""
+                   progress=None, *, llm=None, kb=None, today=None) -> tuple[dict, list[dict]]:
+    """progress(сделано, всего) — необязательный колбэк, им пользуется админка.
+    today — «сегодня» для бота (функция без аргументов); по умолчанию настоящая дата."""
     owns_llm = llm is None
     llm = llm or make_provider(settings)
     kb = kb or KnowledgeBase.load(settings.kb_dir)
     assistant = Assistant(kb, llm, min_score=settings.retrieval_min_score,
-                          confidence_threshold=settings.confidence_threshold)
+                          confidence_threshold=settings.confidence_threshold, **({"today": today} if today else {}))
     rows = []
     histories: dict[str, list[tuple[str, str]]] = {}  # диалоги: строки с одним dialog идут подряд, с историей
     last: dict[str, str] = {}                           # прошлое сообщение клиента в диалоге, в любом статусе

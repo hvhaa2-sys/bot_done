@@ -8,6 +8,7 @@ import re
 import sqlite3
 from collections import Counter
 from datetime import date, datetime
+from typing import TYPE_CHECKING
 
 from urllib.parse import urlencode, urlsplit
 
@@ -16,6 +17,9 @@ from .core.client_intent import accepts_offer
 from .core.text import stem
 from .core.calendar_period import Period, dates
 from .placements import Placements
+
+if TYPE_CHECKING:
+    from .registry_reader import RegistryReader
 
 DAY_ONLY = re.compile(r"(?:а\s+)?(?:на\s+)?(\d{1,2})[-‑]?(?:е|ое|го)[ ?!.]*")
 HOLIDAYS = re.compile(r"(?:а\s+)?на\s+(?:(?:новогодние|майские)\s+праздники|праздники|выходные)[?!. ]*")
@@ -195,7 +199,7 @@ async def manager_booking_url(services, question, answer=""):
     return ""
 
 
-def calendar_reply(registry: Placements, question: str, history: list, now: datetime, assistant,
+def calendar_reply(registry: Placements | RegistryReader, question: str, history: list, now: datetime, assistant,
                    conversation=None) -> Reply | None:
     today = now.date()
     text = question.casefold().replace("ё", "е")

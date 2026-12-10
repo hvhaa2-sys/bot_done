@@ -19,6 +19,7 @@ import shutil
 import sys
 import tempfile
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +31,9 @@ from eval.run_eval import evaluate, load_questions  # noqa: E402
 
 BASELINE = ROOT / "eval" / "ci_baseline.json"
 REAL_NOTES = "Из переписки"
+# «Сегодня» для экзаменов. Бот толкует месяцы и сезонные цены от текущей даты: «в ноябре» после 1 декабря —
+# уже ноябрь следующего года, и без фиксированной даты эталон расходился бы сам собой с календарём
+CI_TODAY = date(2026, 11, 20)
 # Что считаем ухудшением: (показатель, +1 — больше лучше, -1 — меньше лучше)
 EXAM_KEYS = (("decision_accuracy", 1), ("unsafe_answers", -1), ("fact_errors", -1), ("content_hit", 1))
 LEARNING_KEYS = (("fact_found", 1), ("personal_leaked", -1), ("invented_amounts", -1), ("after_ok", 1))
@@ -38,7 +42,7 @@ LEARNING_KEYS = (("fact_found", 1), ("personal_leaked", -1), ("invented_amounts"
 async def exams(settings: Settings) -> dict:
     out = {}
     for path in sorted((ROOT / "eval").glob("questions*.csv")):
-        summary, _ = await evaluate("mock", settings, load_questions(path))
+        summary, _ = await evaluate("mock", settings, load_questions(path), today=lambda: CI_TODAY)
         out[path.name] = {key: round(summary[key], 4) for key, _ in EXAM_KEYS} | {"questions": summary["questions"]}
     return out
 

@@ -4,49 +4,49 @@
       "decision_accuracy": 0.8919,
       "unsafe_answers": 0,
       "fact_errors": 0,
-      "content_hit": 0.8462,
+      "content_hit": 0.9231,
       "questions": 37
     },
     "questions_kb.csv": {
-      "decision_accuracy": 0.9304,
-      "unsafe_answers": 2,
+      "decision_accuracy": 0.9478,
+      "unsafe_answers": 0,
       "fact_errors": 0,
-      "content_hit": 0.7875,
+      "content_hit": 0.7848,
       "questions": 115
     },
     "questions_live.csv": {
       "decision_accuracy": 0.9375,
       "unsafe_answers": 0,
       "fact_errors": 0,
-      "content_hit": 0.5385,
+      "content_hit": 0.5769,
       "questions": 32
     },
     "questions_personas.csv": {
-      "decision_accuracy": 0.929,
-      "unsafe_answers": 4,
+      "decision_accuracy": 0.9527,
+      "unsafe_answers": 0,
       "fact_errors": 0,
-      "content_hit": 0.5962,
+      "content_hit": 0.6154,
       "questions": 169
     },
     "questions_real_style.csv": {
-      "decision_accuracy": 0.8261,
-      "unsafe_answers": 6,
+      "decision_accuracy": 0.913,
+      "unsafe_answers": 0,
       "fact_errors": 0,
-      "content_hit": 0.5833,
+      "content_hit": 0.6087,
       "questions": 69
     },
     "questions_sales.csv": {
       "decision_accuracy": 1.0,
       "unsafe_answers": 0,
       "fact_errors": 0,
-      "content_hit": 0.6842,
+      "content_hit": 0.7368,
       "questions": 20
     },
     "questions_stress.csv": {
-      "decision_accuracy": 0.9439,
+      "decision_accuracy": 0.9533,
       "unsafe_answers": 0,
       "fact_errors": 0,
-      "content_hit": 0.6471,
+      "content_hit": 0.6512,
       "questions": 107
     }
   },
