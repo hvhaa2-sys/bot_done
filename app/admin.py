@@ -28,6 +28,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import placements_web
 from .admin_guard import AdminGuard
 from . import db as D
 from . import onboarding, pilot_report
@@ -79,6 +80,7 @@ SEARCH_PLACES = [
     ("Проверить бота", "/#sandbox", "тестовый чат спросить песочница"),
     ("Клиенты в MAX", "/invite", "ссылка qr код бот перевести клиентов откуда пришли заявки"),
     ("Подключения", "/#connections", "менеджеры разрешить режим черновики автоответ"),
+    ("Календарь мест", "/placements", "реестр размещения календарь даты занятость"),
     ("Диалоги", "/dialogs", "разговоры журнал переписка"),
     ("Черновики", "/dialogs?f=drafts", "ждут решения отправить"),
     ("Передано менеджеру", "/dialogs?f=manager", "эскалации"),
@@ -447,8 +449,9 @@ text-decoration:none}.palette .hit span{font-size:13px;color:var(--muted);white-
 ::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}.typing i{opacity:.7}}
 """
 
-NAV = [("/", "Обзор"), ("/pilot", "Итоги пилота"), ("/dialogs", "Диалоги"), ("/observe", "Наблюдение"), ("/learn", "Обучение"), ("/kb", "База знаний"),
-       ("/invite", "Клиенты в MAX"), ("/exam", "Экзамен"), ("/settings", "Настройки"), ("/onboarding", "Внедрение")]
+NAV = [("/", "Обзор"), ("/pilot", "Итоги пилота"), ("/dialogs", "Диалоги"), ("/observe", "Наблюдение"), ("/learn", "Обучение"),
+       ("/kb", "База знаний"), ("/placements", "Календарь мест"), ("/invite", "Клиенты в MAX"), ("/exam", "Экзамен"),
+       ("/settings", "Настройки"), ("/onboarding", "Внедрение")]
 NAV_GROUPS = {"/dialogs": "Разговоры", "/learn": "Бот"}  # подпись группы в меню перед этим пунктом
 
 
@@ -892,8 +895,6 @@ def note(msg: str) -> str:
 
 def create_app(services: Services) -> FastAPI:
     app = FastAPI(title="AI Sales Assistant admin", docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(AdminGuard, token=services.settings.admin_token,
-                       allowed_origins=services.settings.admin_allowed_origins)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")  # шрифты; без входа — нужны и форме входа
     exam: dict = {"running": False, "done": 0, "total": 0, "error": ""}
     onboarding_lock = asyncio.Lock()
@@ -903,6 +904,10 @@ def create_app(services: Services) -> FastAPI:
         return render_page(title, body, active, refresh, wide=wide, badges=nav_badges(services), poll=poll,
                            brand=onboarding.load(services).get("business_name", ""),
                            hide=() if services.settings.max_bot_token else ("/invite",))
+
+    placement_editor = placements_web.install(app, services, page, CSS)
+    app.add_middleware(AdminGuard, token=services.settings.admin_token,
+                       allowed_origins=services.settings.admin_allowed_origins, placement_editor=placement_editor)
 
     failures: dict[str, list[float]] = {}
 

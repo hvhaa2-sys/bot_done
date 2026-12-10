@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from .channels.observation import ObservationQueue
 from .core.calendar_period import SINGLE
+from .placements import Placements
 from .placements_query import SALES_DATES, calendar_reply
 from .registry_reader import RegistryReader
 from .max_inbox import MaxInbox
@@ -177,6 +178,7 @@ class Services:
         self.calendar_reader = RegistryReader(socket) if socket else None
         self.base_settings = settings
         self.db = Database(settings.db_path)
+        self.placements = Placements(settings.db_path)
         self.overrides = self._load_overrides()
         self.settings = apply(settings, self.overrides)
         self._llm_fixed = llm is not None  # в тестах модель подменена — не пересоздаём
@@ -630,14 +632,18 @@ class Services:
         assistant = self.draft_assistant() if draft else self.assistant
         if connection_id and not draft and self.max_llm is not None and connection_id == self.settings.max_deepseek_connection_id:
             assistant = self._make_assistant(ReserveProvider(self.max_llm, lambda: self.llm, self._flash_failed))
-        if self.calendar_reader is not None:
-            calendar = await asyncio.to_thread(calendar_reply, self.calendar_reader, question, history or [],
-                                               self.local_now(), assistant, conversation)
-            if calendar is not None:
-                if conversation is not None:
-                    conversation.observe(assistant.kb, question)
-                    conversation.finish(calendar.decision, calendar.reason)
-                return calendar
+        # Реестр мест: на сервере — закрытый реестр через сокет, на стенде без сокета — свой, из этой же базы,
+        # если в нём заведены места. Пустой реестр вопрос о занятости не разбирает: его ведёт менеджер
+        registry = self.calendar_reader
+        if registry is None and await asyncio.to_thread(self.placements.places):
+            registry = self.placements
+        calendar = None if registry is None else await asyncio.to_thread(
+            calendar_reply, registry, question, history or [], self.local_now(), assistant, conversation)
+        if calendar is not None:
+            if conversation is not None:
+                conversation.observe(assistant.kb, question)
+                conversation.finish(calendar.decision, calendar.reason)
+            return calendar
         reply = await assistant.answer(question, history, allow_llm=not limited, last_question=last_question,
                                             conversation=conversation)
         if (self.calendar_reader is not None and reply.is_answer and not reply.reason

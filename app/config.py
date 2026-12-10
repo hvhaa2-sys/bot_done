@@ -67,6 +67,8 @@ class Settings:
     max_deepseek_connection_id: str = ""
     deepseek_api_key: str = ""
 
+    placements_public_demo: bool = False
+
     @classmethod
     def load(cls) -> "Settings":
         _load_dotenv(ROOT / ".env")
@@ -109,6 +111,7 @@ class Settings:
             speech_enabled=_bool(env("SPEECH_ENABLED", "false")),
             speech_python=env("SPEECH_PYTHON", ""),
             admin_password_hash=env("ADMIN_PASSWORD_HASH", ""),
+            placements_public_demo=_bool(env("PLACEMENTS_PUBLIC_DEMO", "")),
             admin_allowed_origins=env("ADMIN_ALLOWED_ORIGINS", ""),
             gigachat_ca_bundle=env("GIGACHAT_CA_BUNDLE", ""),
             max_deepseek_connection_id=env("MAX_DEEPSEEK_CONNECTION_ID", "").strip(),
